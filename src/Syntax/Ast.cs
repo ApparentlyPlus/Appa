@@ -255,3 +255,80 @@ record SizeofExpr(string TypeName, TextSpan Span) : Expr(Span);
 record DefaultExpr(string TypeName, TextSpan Span) : Expr(Span);
 
 #endregion
+
+#region Statements
+
+record NativeStmt(NativeBody Body, TextSpan Span) : Stmt(Span);
+
+/// <summary>
+/// A local variable declaration. Type is null when the type is inferred from the initializer. Init
+/// is null for declarations without an initializer.
+/// </summary>
+record LetStmt(string? Type, string Name, Expr? Init, TextSpan Span) : Stmt(Span);
+
+/// <summary>
+/// An assignment statement. Op is the assignment operator ("=", "+=", "-=", etc.). Target must be
+/// an lvalue expression.
+/// </summary>
+record AssignStmt(Expr Target, string Op, Expr Value, TextSpan Span) : Stmt(Span);
+
+record ExprStmt(Expr E, TextSpan Span) : Stmt(Span);
+
+record IfStmt(Expr Cond, Stmt Then, Stmt? Else, TextSpan Span) : Stmt(Span);
+
+record WhileStmt(Expr Cond, Stmt Body, TextSpan Span) : Stmt(Span);
+
+record ForStmt(Stmt? Init, Expr? Cond, Expr? Step, Block Body, TextSpan Span) : Stmt(Span);
+
+record ForInStmt(string Var, Expr Collection, Block Body, TextSpan Span) : Stmt(Span);
+
+record ReturnStmt(Expr? Value, TextSpan Span) : Stmt(Span);
+
+record BreakStmt(TextSpan Span) : Stmt(Span);
+
+record ContinueStmt(TextSpan Span) : Stmt(Span);
+
+record TryCatchStmt(Block Try, Block Catch, TextSpan Span) : Stmt(Span);
+
+/// <summary>
+/// A switch statement. Cases is the list of arms; Default is the optional fallback block. There is
+/// no fallthrough: break and continue inside a case target the enclosing loop.
+/// </summary>
+record SwitchStmt(Expr Scrutinee, IReadOnlyList<SwitchCase> Cases, Block? Default, TextSpan Span) : Stmt(Span);
+
+record SwitchCase(IReadOnlyList<Expr> Labels, Block Body, TextSpan Span);
+
+/// <summary>
+/// A match statement that scrutinizes a union value by variant. Each case binds the variant's
+/// fields as locals in its body. Default is the optional fallback block.
+/// </summary>
+record MatchStmt(Expr Scrutinee, IReadOnlyList<MatchCase> Cases, Block? Default, TextSpan Span) : Stmt(Span);
+
+record MatchCase(string Variant, IReadOnlyList<string> Bindings, Block Body, TextSpan Span);
+
+/// <summary>
+/// An unsafe block. Pointer operations (address-of, dereference) are only legal inside one.
+/// </summary>
+record UnsafeBlock(IReadOnlyList<Stmt> Stmts, TextSpan Span) : Stmt(Span);
+
+/// <summary>
+/// A defer statement. Action runs on every exit from the enclosing block, in LIFO order with other
+/// defers. Action may not itself transfer control.
+/// </summary>
+record DeferStmt(Stmt Action, TextSpan Span) : Stmt(Span);
+
+record ThrowStmt(TextSpan Span) : Stmt(Span);
+
+/// <summary>
+/// A debug statement. Raw is the raw string literal including quotes. Lowered to the environment's
+/// debug binding. Hard error in a release build.
+/// </summary>
+record DebugStmt(string Raw, TextSpan Span) : Stmt(Span);
+
+/// <summary>
+/// A panic statement. Raw is the raw string literal including quotes. Lowered to the environment's
+/// panic binding. Only legal in kernel context. Hard error in a release build.
+/// </summary>
+record PanicStmt(string Raw, TextSpan Span) : Stmt(Span);
+
+#endregion
