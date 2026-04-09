@@ -14,8 +14,8 @@ record Program(IReadOnlyList<TopLevel> Items)
 }
 
 /// <summary>
-/// A generic instantiation site found during parsing, e.g. List[int]. The Monomorphizer reads
-/// these to know which concrete copies to generate before the type resolver runs.
+/// A generic instantiation site found during parsing, eg. List[int]. The Monomorphizer reads these
+/// to know which concrete copies to generate before the type resolver runs.
 /// </summary>
 record GenericUse(string Base, IReadOnlyList<string> Args, TextSpan Span);
 
@@ -31,7 +31,7 @@ record ImportDecl(string Name, bool IsPath, TextSpan Span) : TopLevel(Span);
 
 /// <summary>
 /// Marks exactly one file in the build as the environment definition. The environment file
-/// provides the intrinsic bindings (I/O, ARC, panic, etc.) for the target.
+/// provides the intrinsic bindings (I/O, ARC, panic) for the target.
 /// </summary>
 record EnvironmentDecl(TextSpan Span) : TopLevel(Span);
 
@@ -176,5 +176,82 @@ abstract record Expr(TextSpan Span);
 abstract record Stmt(TextSpan Span);
 
 record Block(IReadOnlyList<Stmt> Stmts, TextSpan Span) : Stmt(Span);
+
+#endregion
+
+#region Expressions
+
+/// <summary>
+/// An integer literal, eg. 42 or 0xFF. Value holds the raw source spelling including any suffix
+/// (u, L) so the backend can emit the right C constant.
+/// </summary>
+record IntLitExpr(string Value, TextSpan Span) : Expr(Span);
+
+record CharLitExpr(int Value, TextSpan Span) : Expr(Span);
+
+/// <summary>
+/// A floating-point literal, eg. 3.14 or 1e9f. Value holds the raw source spelling including any
+/// suffix so the backend can choose float vs double.
+/// </summary>
+record FloatLitExpr(string Value, TextSpan Span) : Expr(Span);
+
+record BoolLitExpr(string Value, TextSpan Span) : Expr(Span);
+
+record StrLitExpr(string Value, TextSpan Span) : Expr(Span);
+
+record NullExpr(TextSpan Span) : Expr(Span);
+
+/// <summary>
+/// An interpolated string. Parts alternates between StrLitExpr (literal segments) and arbitrary
+/// Expr (embedded expressions). Built by the parser from the InterpStrStart, StrLit,
+/// brace-delimited expr, and InterpStrEnd token stream the lexer emits.
+/// </summary>
+record InterpStrExpr(IReadOnlyList<Expr> Parts, TextSpan Span) : Expr(Span);
+
+record IdentExpr(string Name, TextSpan Span) : Expr(Span);
+
+record CastExpr(string TargetType, Expr Value, TextSpan Span) : Expr(Span);
+
+record CallExpr(Expr Callee, IReadOnlyList<Expr> Args, TextSpan Span) : Expr(Span);
+
+record MemberAccessExpr(Expr Object, string Member, TextSpan Span) : Expr(Span);
+
+record IndexExpr(Expr Object, Expr Index, TextSpan Span) : Expr(Span);
+
+record BinExpr(string Op, Expr Left, Expr Right, TextSpan Span) : Expr(Span);
+
+record TernaryExpr(Expr Cond, Expr Then, Expr Else, TextSpan Span) : Expr(Span);
+
+record UnaryExpr(string Op, Expr Operand, TextSpan Span) : Expr(Span);
+
+record PostfixExpr(string Op, Expr Operand, TextSpan Span) : Expr(Span);
+
+/// <summary>
+/// Object construction. Args holds constructor arguments for class instantiation; CollectionInit
+/// holds the bracketed element list for collection construction.
+/// </summary>
+record NewExpr(string Type, IReadOnlyList<Expr> Args, IReadOnlyList<Expr> CollectionInit, TextSpan Span) : Expr(Span);
+
+record ArrayLitExpr(IReadOnlyList<Expr> Elems, TextSpan Span) : Expr(Span);
+
+/// <summary>
+/// Address-of expression. Takes the address of an lvalue. Only legal inside unsafe blocks.
+/// </summary>
+record AddrOfExpr(Expr Target, TextSpan Span) : Expr(Span);
+
+/// <summary>
+/// A ref argument at a call site, eg. ref x. Passes an lvalue by reference. Only legal as a direct
+/// call argument, not in any other expression position.
+/// </summary>
+record RefArgExpr(Expr Target, TextSpan Span) : Expr(Span);
+
+/// <summary>
+/// Pointer dereference, eg. *ptr. Only legal inside unsafe blocks.
+/// </summary>
+record DerefExpr(Expr Ptr, TextSpan Span) : Expr(Span);
+
+record SizeofExpr(string TypeName, TextSpan Span) : Expr(Span);
+
+record DefaultExpr(string TypeName, TextSpan Span) : Expr(Span);
 
 #endregion
