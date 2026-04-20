@@ -2,8 +2,6 @@ namespace Appa;
 
 // Every AST node gets a TextSpan on creation - none are built without a location.
 
-using System.Collections.Generic;
-
 /// <summary>
 /// Root of the AST. Holds our top-level declarations in source order, plus generic instantiation
 /// requests we collected while parsing so the Monomorphizer can consume them.
