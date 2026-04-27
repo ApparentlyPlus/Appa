@@ -1,5 +1,6 @@
 namespace Appa;
 
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 
 #region Primitive types
@@ -101,6 +102,8 @@ record IrPrimType(string CName) : IrType
 
 record IrClassRef(string ClassName) : IrType
 {
+    private static readonly ConcurrentDictionary<string, IrClassRef> Cache = new();
+    public static IrClassRef Get(string className) => Cache.GetOrAdd(className, name => new IrClassRef(name));
     private readonly bool _isString = ClassName is "String" or "gata_String";
     public override string ToCType() => throw new NotImplementedException();
     public override string MangledName => ClassName;
@@ -117,6 +120,9 @@ record IrClassRef(string ClassName) : IrType
 /// </summary>
 record IrEnumType(string Name) : IrType
 {
+    private static readonly ConcurrentDictionary<string, IrEnumType> Cache = new();
+    public static IrEnumType Get(string name) => Cache.GetOrAdd(name, n => new IrEnumType(n));
+
     private readonly string _cType = Mangler.Enum(Name);
     public override string ToCType() => _cType;
     public override string MangledName => Name;
@@ -124,6 +130,9 @@ record IrEnumType(string Name) : IrType
 
 record IrPtrType(IrType Inner) : IrType
 {
+    private static readonly ConcurrentDictionary<IrType, IrPtrType> Cache = new();
+    public static IrPtrType Get(IrType inner) => Cache.GetOrAdd(inner, i => new IrPtrType(i));
+
     private readonly string _cType = $"{Inner.ToCType()}*";
     public override string ToCType() => _cType;
     public override string MangledName => Inner.MangledName + "_p";
@@ -145,6 +154,9 @@ record IrArrayType(IrType Elem, int Size) : IrType
 
 record IrResultType(IrType Inner) : IrType
 {
+    private static readonly ConcurrentDictionary<IrType, IrResultType> Cache = new();
+    public static IrResultType Get(IrType inner) => Cache.GetOrAdd(inner, i => new IrResultType(i));
+
     public string ResultName { get; } = $"Result_{(
         Inner switch
         {
@@ -197,5 +209,98 @@ record IrUnionType(string Name) : IrType
     public override string ToCType() => _cType;
     public override string MangledName => Name;
 }
+
+#endregion
+
+#region Expressions
+
+abstract record IrExpr(IrType Type) { public TextSpan Span { get; init; } = TextSpan.None; }
+
+// Note for literals:
+// IrLitInt - Value is the literal's 64-bit bit pattern. T is the type selected by
+// suffix or magnitude (int by default). CText, when set, is the exact C
+// text to emit (hex forms, suffixed forms); otherwise Value is printed.
+// IrLitFloat - Raw is emitted verbatim (valid C including exponent and trailing `f`).
+// T is double by default, float for an `f` suffix.
+
+record IrLitInt(long Value, IrType? T = null, string? CText = null) : IrExpr(T ?? IrType.Int);
+
+record IrLitChar(int Codepoint) : IrExpr(IrType.Char);
+
+record IrLitFloat(string Raw, IrType? T = null) : IrExpr(T ?? IrType.Double);
+
+record IrLitBool(bool Value) : IrExpr(IrType.Bool);
+
+record IrLitString(string Raw) : IrExpr(IrType.String);
+
+record IrLitNull(IrType T) : IrExpr(T);
+
+record IrEnumConst(string EnumName, string Member) : IrExpr(IrEnumType.Get(EnumName));
+
+// Identifiers
+// IrVar.IsRef: the variable resolves to a `ref` parameter - emitted as a dereferenced
+// pointer (*name) instead of a bare name, for both reads and writes. Set by the resolver.
+record IrVar(string Name, IrType T, bool IsRef = false) : IrExpr(T);
+
+record IrSelfExpr(string ClassName) : IrExpr(IrClassRef.Get(ClassName));
+
+record IrFieldLoad(IrExpr Obj, string Field, IrType FieldType) : IrExpr(FieldType);
+
+record IrIndex(IrExpr Obj, IrExpr Idx, IrType ElemType) : IrExpr(ElemType);
+
+// Calls - CName is the fully-qualified C function name
+record IrStaticCall(string CName, IrType RetType, List<IrExpr> Args) : IrExpr(RetType);
+
+record IrInstanceCall(IrExpr Recv, string CName, IrType RetType, List<IrExpr> Args) : IrExpr(RetType);
+
+record IrThrowsCall(string CName, IrType InnerType, List<IrExpr> Args) : IrExpr(IrResultType.Get(InnerType));
+
+record IrThrowsInstanceCall(IrExpr Recv, string CName, IrType InnerType, List<IrExpr> Args) : IrExpr(IrResultType.Get(InnerType));
+
+/// <summary>
+/// A bare reference to a free function by name, decaying to a function-pointer value. CName is a
+/// valid C function-pointer value with no cast needed.
+/// </summary>
+record IrFuncRef(string CName, IrFuncPtrType T) : IrExpr(T);
+
+record IrIndirectCall(IrExpr Target, IrType Ret, List<IrExpr> Args) : IrExpr(Ret);
+
+record IrUnionConstruct(IrUnionType T, int VariantIndex, List<IrExpr> Args) : IrExpr(T);
+
+/// <summary>
+/// Reads one payload field of a union's active variant. Only emitted after the tag has already
+/// been tested.
+/// </summary>
+record IrUnionField(IrExpr Union, int VariantIndex, string Field, IrType FieldType) : IrExpr(FieldType);
+
+// Operators
+record IrBinOp(string Op, IrExpr Left, IrExpr Right, IrType T) : IrExpr(T);
+
+record IrTernary(IrExpr Cond, IrExpr Then, IrExpr Else, IrType T) : IrExpr(T);
+
+record IrUnaryOp(string Op, IrExpr Operand, IrType T) : IrExpr(T);
+
+record IrPostfix(string Op, IrExpr Operand) : IrExpr(Operand.Type);
+
+record IrCast(IrType To, IrExpr Value) : IrExpr(To);
+
+// Allocation
+record IrNew(string ClassName, List<IrExpr> Args) : IrExpr(IrClassRef.Get(ClassName));
+
+record IrNewInit(string ClassName, List<IrExpr> Args, string AddCName, List<IrExpr> Inits)
+    : IrExpr(IrClassRef.Get(ClassName));
+
+record IrArrayLit(IrArrayType ArrType, List<IrExpr> Elems) : IrExpr(ArrType);
+
+record IrInterp(List<IrExpr> Parts) : IrExpr(IrType.String);
+
+// Unsafe
+record IrAddrOf(IrExpr Target) : IrExpr(IrPtrType.Get(Target.Type));
+
+record IrDeref(IrExpr Ptr, IrType T) : IrExpr(T);
+
+record IrSizeof(IrType Of) : IrExpr(IrType.SizeT);
+
+record IrDefault(IrType Of) : IrExpr(Of);
 
 #endregion
