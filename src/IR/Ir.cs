@@ -304,3 +304,82 @@ record IrSizeof(IrType Of) : IrExpr(IrType.SizeT);
 record IrDefault(IrType Of) : IrExpr(Of);
 
 #endregion
+
+#region Statements
+
+abstract record IrStmt { public TextSpan Span { get; init; } = TextSpan.None; }
+
+record IrBlock(List<IrStmt> Stmts) : IrStmt;
+
+record IrNativeStmt(string KernelC, string UserC) : IrStmt;
+
+// Verbatim C produced by a lowering pass (Result branches, gotos/labels). Printed as-is.
+record IrRaw(string Code) : IrStmt;
+
+record IrDeclVar(string Name, IrType Type, IrExpr? Init) : IrStmt;
+
+record IrAssign(IrExpr Target, string Op, IrExpr Value) : IrStmt;
+
+record IrExprStmt(IrExpr Expr) : IrStmt;
+
+record IrReturn(IrExpr? Value) : IrStmt;
+
+record IrBreak() : IrStmt;
+
+record IrContinue() : IrStmt;
+
+record IrIf(IrExpr Cond, IrBlock Then, IrBlock? Else) : IrStmt;
+
+record IrWhile(IrExpr Cond, IrBlock Body) : IrStmt;
+
+record IrFor(IrStmt? Init, IrExpr? Cond, IrExpr? Step, IrBlock Body) : IrStmt;
+
+// ArraySize >= 0: iterate a fixed array by value (coll._[i], length known from type).
+// ArraySize < 0:  iterate a collection via its LenCName/GetCName functions.
+record IrForIn(string Var, IrType ElemType, string LenCName, string GetCName,
+               IrExpr Collection, IrBlock Body, int ArraySize = -1) : IrStmt;
+
+record IrTryCatch(IrBlock Try, IrBlock Catch, int Seq) : IrStmt;
+
+// Lowered to an if/else-if chain in Desugar; never reaches the backend as a switch.
+/// <summary>
+/// A switch statement. Lowered to an if/else-if chain by Desugar; never reaches the backend.
+/// </summary>
+record IrSwitch(IrExpr Scrutinee, List<IrSwitchCase> Cases, IrBlock? Default) : IrStmt;
+
+record IrSwitchCase(List<IrExpr> Labels, IrBlock Body);
+
+// Lowered to an if/else-if chain on the union tag in Desugar; never reaches the backend.
+/// <summary>
+/// A match statement over a union type. Lowered to an if/else-if chain by Desugar; never reaches
+/// the backend.
+/// </summary>
+record IrMatch(IrExpr Scrutinee, IrUnionType UnionT, List<IrMatchCase> Cases, IrBlock? Default) : IrStmt;
+
+// FieldName is the variant's own field; BindName is the local the pattern introduced.
+// They can differ: `case Circle(r)` binds field `radius` to local `r`.
+record IrMatchBind(string FieldName, string BindName, IrType Type);
+
+record IrMatchCase(int VariantIndex, List<IrMatchBind> Binds, IrBlock Body);
+
+record IrUnsafeBlock(IrBlock Body) : IrStmt;
+
+// The Ownership pass lowers defer: Action is spliced into every exit path of the
+// enclosing block in LIFO order, then this node is dropped. Never reaches the backend.
+/// <summary>
+/// A defer statement. Lowered by the Ownership pass; never reaches the backend.
+/// </summary>
+record IrDefer(IrStmt Action) : IrStmt;
+
+// The Ownership pass lowers throw: releases owned values, then emits an error Result or goto catch.
+/// <summary>
+/// A throw statement. Lowered by the Ownership pass; never reaches the backend.
+/// </summary>
+record IrThrow() : IrStmt;
+
+// Raw includes the quotes. No String allocation - calls the env's _env_dbg / _env_panic directly.
+record IrDebug(string Raw) : IrStmt;
+
+record IrPanic(string Raw) : IrStmt;
+
+#endregion
