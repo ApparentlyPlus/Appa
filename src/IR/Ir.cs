@@ -217,6 +217,7 @@ record IrUnionType(string Name) : IrType
 abstract record IrExpr(IrType Type) { public TextSpan Span { get; init; } = TextSpan.None; }
 
 // Note for literals:
+
 // IrLitInt - Value is the literal's 64-bit bit pattern. T is the type selected by
 // suffix or magnitude (int by default). CText, when set, is the exact C
 // text to emit (hex forms, suffixed forms); otherwise Value is printed.
@@ -237,9 +238,6 @@ record IrLitNull(IrType T) : IrExpr(T);
 
 record IrEnumConst(string EnumName, string Member) : IrExpr(IrEnumType.Get(EnumName));
 
-// Identifiers
-// IrVar.IsRef: the variable resolves to a `ref` parameter - emitted as a dereferenced
-// pointer (*name) instead of a bare name, for both reads and writes. Set by the resolver.
 record IrVar(string Name, IrType T, bool IsRef = false) : IrExpr(T);
 
 record IrSelfExpr(string ClassName) : IrExpr(IrClassRef.Get(ClassName));
@@ -273,7 +271,6 @@ record IrUnionConstruct(IrUnionType T, int VariantIndex, List<IrExpr> Args) : Ir
 /// </summary>
 record IrUnionField(IrExpr Union, int VariantIndex, string Field, IrType FieldType) : IrExpr(FieldType);
 
-// Operators
 record IrBinOp(string Op, IrExpr Left, IrExpr Right, IrType T) : IrExpr(T);
 
 record IrTernary(IrExpr Cond, IrExpr Then, IrExpr Else, IrType T) : IrExpr(T);
@@ -294,7 +291,6 @@ record IrArrayLit(IrArrayType ArrType, List<IrExpr> Elems) : IrExpr(ArrType);
 
 record IrInterp(List<IrExpr> Parts) : IrExpr(IrType.String);
 
-// Unsafe
 record IrAddrOf(IrExpr Target) : IrExpr(IrPtrType.Get(Target.Type));
 
 record IrDeref(IrExpr Ptr, IrType T) : IrExpr(T);
@@ -334,14 +330,11 @@ record IrWhile(IrExpr Cond, IrBlock Body) : IrStmt;
 
 record IrFor(IrStmt? Init, IrExpr? Cond, IrExpr? Step, IrBlock Body) : IrStmt;
 
-// ArraySize >= 0: iterate a fixed array by value (coll._[i], length known from type).
-// ArraySize < 0:  iterate a collection via its LenCName/GetCName functions.
 record IrForIn(string Var, IrType ElemType, string LenCName, string GetCName,
                IrExpr Collection, IrBlock Body, int ArraySize = -1) : IrStmt;
 
 record IrTryCatch(IrBlock Try, IrBlock Catch, int Seq) : IrStmt;
 
-// Lowered to an if/else-if chain in Desugar; never reaches the backend as a switch.
 /// <summary>
 /// A switch statement. Lowered to an if/else-if chain by Desugar; never reaches the backend.
 /// </summary>
@@ -349,37 +342,147 @@ record IrSwitch(IrExpr Scrutinee, List<IrSwitchCase> Cases, IrBlock? Default) : 
 
 record IrSwitchCase(List<IrExpr> Labels, IrBlock Body);
 
-// Lowered to an if/else-if chain on the union tag in Desugar; never reaches the backend.
 /// <summary>
 /// A match statement over a union type. Lowered to an if/else-if chain by Desugar; never reaches
 /// the backend.
 /// </summary>
 record IrMatch(IrExpr Scrutinee, IrUnionType UnionT, List<IrMatchCase> Cases, IrBlock? Default) : IrStmt;
 
-// FieldName is the variant's own field; BindName is the local the pattern introduced.
-// They can differ: `case Circle(r)` binds field `radius` to local `r`.
 record IrMatchBind(string FieldName, string BindName, IrType Type);
 
 record IrMatchCase(int VariantIndex, List<IrMatchBind> Binds, IrBlock Body);
 
 record IrUnsafeBlock(IrBlock Body) : IrStmt;
 
-// The Ownership pass lowers defer: Action is spliced into every exit path of the
-// enclosing block in LIFO order, then this node is dropped. Never reaches the backend.
 /// <summary>
 /// A defer statement. Lowered by the Ownership pass; never reaches the backend.
 /// </summary>
 record IrDefer(IrStmt Action) : IrStmt;
 
-// The Ownership pass lowers throw: releases owned values, then emits an error Result or goto catch.
 /// <summary>
 /// A throw statement. Lowered by the Ownership pass; never reaches the backend.
 /// </summary>
 record IrThrow() : IrStmt;
 
-// Raw includes the quotes. No String allocation - calls the env's _env_dbg / _env_panic directly.
 record IrDebug(string Raw) : IrStmt;
 
 record IrPanic(string Raw) : IrStmt;
+
+#endregion
+
+#region Functions and classes
+
+enum Visibility { Shared, Kernel, User }
+
+record IrParam(string Name, IrType Type, bool IsRef = false);
+
+/// <summary>
+/// An IR function - either a free function or a class method. Body is null for native functions;
+/// NativeKernel/NativeUser carry the C text instead.
+/// </summary>
+record IrFunction(
+    string Name,
+    string CName,
+    IrType ReturnType,
+    List<IrParam> Params,
+    bool IsStatic,
+    bool IsEntry,
+    bool IsThrows,
+    bool IsLib,
+    Visibility Vis,
+    string? OwnerClass,
+    IrBlock? Body,
+    string? NativeKernel,
+    string? NativeUser,
+    List<Annotation> Annotations
+);
+
+record IrField(string Name, IrType Type, IrExpr? Init);
+
+record RawFieldBlock(string Kernel, string User);
+
+record IrOperator(
+    string Op,
+    string CName,
+    IrType ReturnType,
+    List<IrParam> Params,
+    string OwnerClass,
+    bool IsLib,
+    Visibility Vis,
+    IrBlock? Body,
+    string? NativeKernel,
+    string? NativeUser
+);
+
+/// <summary>
+/// An IR class declaration with its fields, methods, and operator overloads. Keep marks a class as
+/// exempt from Dce reachability and Densifier renaming.
+/// </summary>
+record IrClass(
+    string Name,
+    string CName,
+    bool IsLib,
+    Visibility Vis,
+    List<RawFieldBlock> RawFields,
+    List<IrField> Fields,
+    List<IrFunction> Methods,
+    List<IrOperator> Operators,
+    bool HasInit,
+    Dictionary<string, IrExpr> FieldInits,
+    bool IsModule = false,
+    // @keep - exempt from Dce reachability sweep and Densifier dense renaming.
+    bool Keep = false
+);
+
+record IrProcess(string Name, string Mode, List<IrThread> Threads);
+
+record IrThread(string Name, string Mode, string FullName, IrFunction? EntryFunc);
+
+#endregion
+
+#region Module
+
+// Where a native block lands in the output. Types (default) -> the type section,
+// alongside structs. Preamble -> before #include "gata_shared.h". Boot -> after all functions.
+enum NativeSection { Types, Preamble, Boot }
+
+record IrNativeBlock(string KernelC, string UserC, Visibility Vis,
+                     NativeSection Section = NativeSection.Types);
+
+record IrNativeType(
+    string Name,
+    string CName,
+    string KernelC,
+    string UserC,
+    Visibility Vis
+);
+
+record IrEnum(string Name, string CName, List<(string Name, string? CValue)> Members);
+
+record IrUnionVariant(string Name, string TagCName, List<IrParam> Fields);
+
+record IrUnion(string Name, string CName, List<IrUnionVariant> Variants);
+
+record IrModule(
+    List<IrNativeBlock> NativeBlocks,
+    List<IrNativeType> NativeTypes,
+    List<IrClass> Classes,
+    List<IrFunction> FreeFunctions,
+    List<IrProcess> Processes,
+    List<IrArrayType> ArrayTypes,
+    List<IrEnum> Enums,
+    SymbolTable Symbols,
+    List<IrFuncPtrType> FuncPtrTypes,
+    List<IrUnion> Unions
+)
+{
+    // The realms a build emits are those the environment declared via @preamble:
+    // (kernel)/(boot) -> kernel realm; (user) -> user realm.
+    public bool HasKernelRealm { get; } = NativeBlocks.Any(nb =>
+        nb.Vis == Visibility.Kernel && nb.Section is NativeSection.Preamble or NativeSection.Boot);
+
+    public bool HasUserRealm { get; } = NativeBlocks.Any(nb =>
+        nb.Vis == Visibility.User && nb.Section == NativeSection.Preamble);
+}
 
 #endregion
