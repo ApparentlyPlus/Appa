@@ -159,6 +159,9 @@ sealed class SymbolTable
 
     public bool IsEnum(string name) => Enums.ContainsKey(name);
 
+    public bool IsEnum(ReadOnlySpan<char> name) =>
+        Enums.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name);
+
     public bool IsEnumMember(string e, string m) => Enums.TryGetValue(e, out var ms) && ms.Contains(m);
 
     // Union types: name -> variant list. Globally visible and not generic.
@@ -168,6 +171,9 @@ sealed class SymbolTable
 
     public bool IsUnion(string name) => Unions.ContainsKey(name);
 
+    public bool IsUnion(ReadOnlySpan<char> name) =>
+        Unions.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name);
+
     public List<UnionVariant>? UnionDef(string name) => Unions.GetValueOrDefault(name);
 
     #endregion
@@ -176,7 +182,13 @@ sealed class SymbolTable
 
     public bool IsClass(string name) => _classes.ContainsKey(name);
 
+    public bool IsClass(ReadOnlySpan<char> name) =>
+        _classes.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name);
+
     public string? ClassModule(string name) => _classes.TryGetValue(name, out var s) ? s.Module : null;
+
+    public string? ClassModule(ReadOnlySpan<char> name) =>
+        _classes.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out var s) ? s.Module : null;
 
     public Symbol? LookupMethod(string cls, string method) =>
         _methods.TryGetValue(new(cls, method), out var l) ? l[^1] : null;
