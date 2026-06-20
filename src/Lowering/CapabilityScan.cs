@@ -15,8 +15,24 @@ internal sealed class CapabilityScan(IrModule m) : IrWalker
 
     private readonly Dictionary<string, IrFunction> _funcs = new();
     private readonly Dictionary<string, IrOperator> _ops = new();
-    private readonly HashSet<string> _seen = new();
+    private readonly HashSet<string> _seen = [];
     private readonly Queue<IrStmt> _work = new();
+
+    private static int GetFuncsCapacity(IrModule m)
+    {
+        int methodCount = 0;
+        for (int i = 0; i < m.Classes.Count; i++)
+            methodCount += m.Classes[i].Methods.Count;
+        return methodCount + m.FreeFunctions.Count;
+    }
+
+    private static int GetOpsCapacity(IrModule m)
+    {
+        int opCount = 0;
+        for (int i = 0; i < m.Classes.Count; i++)
+            opCount += m.Classes[i].Operators.Count;
+        return opCount;
+    }
 
     public CapabilityScan Run()
     {

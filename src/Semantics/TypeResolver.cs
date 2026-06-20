@@ -1,6 +1,6 @@
 namespace Appa;
 
-sealed class TypeResolver(
+internal sealed class TypeResolver(
     SymbolTable sym,
     HashSet<string> hasInit,
     HashSet<string> nativeStructs,
@@ -10,21 +10,28 @@ sealed class TypeResolver(
     DiagnosticBag diag)
 {
     // Modules visible to the file currently being resolved (set per file).
-    HashSet<string> _scope = [];
+    private HashSet<string> _scope = [];
 
-    bool ClassInScope(string name) => sym.ClassModule(name) is { } m && _scope.Contains(m);
+    private bool ClassInScope(string name)
+    {
+        return sym.ClassModule(name) is { } m && _scope.Contains(m);
+    }
 
-    bool ClassInScope(ReadOnlySpan<char> name) => sym.ClassModule(name) is { } m && _scope.Contains(m);
-
-    bool FuncInScope(Symbol? f) => f != null && _scope.Contains(f.Module);
+    private bool FuncInScope(Symbol? f)
+    {
+        return f != null && _scope.Contains(f.Module);
+    }
 
     // Every fixed-array (T, N) pair used; the emitter stamps one struct per pair.
-    readonly List<IrArrayType> _arrays = [];
-    int _seq;
+    private readonly List<IrArrayType> _arrays = [];
+    private int _seq;
 
-    string Tmp(string prefix) => $"{prefix}{_seq++}";
+    private string Tmp(string prefix)
+    {
+        return $"{prefix}{_seq++}";
+    }
 
-    IrArrayType Arr(IrType elem, int size)
+    private IrArrayType Arr(IrType elem, int size)
     {
         var a = new IrArrayType(elem, size);
         _arrays.Add(a);
@@ -32,10 +39,10 @@ sealed class TypeResolver(
     }
 
     // Every distinct function-pointer signature used; the emitter stamps one typedef per signature.
-    readonly List<IrFuncPtrType> _fnPtrs = [];
-    readonly Dictionary<FuncPtrKey, IrFuncPtrType> _fnPtrSeen = new();
+    private readonly List<IrFuncPtrType> _fnPtrs = [];
+    private readonly Dictionary<FuncPtrKey, IrFuncPtrType> _fnPtrSeen = [];
 
-    IrFuncPtrType FnPtr(IrType ret, List<IrType> ps)
+    private IrFuncPtrType FnPtr(IrType ret, List<IrType> ps)
     {
         var key = new FuncPtrKey(ret, ps);
         if (_fnPtrSeen.TryGetValue(key, out var existing)) return existing;
@@ -46,14 +53,14 @@ sealed class TypeResolver(
     }
 
     // Generic free-function templates; each distinct instantiation is stamped once.
-    readonly Dictionary<string, (FuncDecl Decl, string File, string Context)> _fnTmpls = new();
-    readonly Queue<(FuncDecl Decl, string File, string Context, Dictionary<string, string> Binds, string Mangled)> _genQ = new();
-    readonly HashSet<string> _genSeen = [];
-    int _lbl;
+    private readonly Dictionary<string, (FuncDecl Decl, string File, string Context)> _fnTmpls = [];
+    private readonly Queue<(FuncDecl Decl, string File, string Context, Dictionary<string, string> Binds, string Mangled)> _genQ = new();
+    private readonly HashSet<string> _genSeen = [];
+    private int _lbl;
 
     // Splits "func(T1,T2)->R" into its parameter type-strings and return type-string,
     // tracking paren/bracket depth so nested types don't split at the wrong comma.
-    static bool TrySplitFuncType(ReadOnlySpan<char> t, out List<Range> ps, out ReadOnlySpan<char> rs)
+    private static bool TrySplitFuncType(ReadOnlySpan<char> t, out List<Range> ps, out ReadOnlySpan<char> rs)
     {
         ps = [];
         rs = default;
@@ -77,14 +84,22 @@ sealed class TypeResolver(
         return true;
     }
 
-    bool IsOpaqueStruct(string cls) => nativeStructs.Contains(cls);
+    private bool IsOpaqueStruct(string cls)
+    {
+        return nativeStructs.Contains(cls);
+    }
 
-    bool HasOpaqueFields(string cls) => nativeStructs.Contains(cls) || opaqueFieldClasses.Contains(cls);
+    private bool HasOpaqueFields(string cls)
+    {
+        return nativeStructs.Contains(cls) || opaqueFieldClasses.Contains(cls);
+    }
 
-    void CheckType(string? gataType, ResolveCtx ctx, TextSpan span, bool allowVoid = false) =>
+    private void CheckType(string? gataType, ResolveCtx ctx, TextSpan span, bool allowVoid = false)
+    {
         CheckType(gataType.AsSpan(), ctx, span, allowVoid);
+    }
 
-    void CheckType(ReadOnlySpan<char> gataType, ResolveCtx ctx, TextSpan span, bool allowVoid = false)
+    private void CheckType(ReadOnlySpan<char> gataType, ResolveCtx ctx, TextSpan span, bool allowVoid = false)
     {
         if (gataType.IsEmpty) return;
         if (gataType.StartsWith("func("))
@@ -130,7 +145,7 @@ sealed class TypeResolver(
                 : $"unknown type '{Mangler.DisplayName(bSpan.ToString())}'");
     }
 
-    void CheckParams(Param[] ps, ResolveCtx ctx)
+    private void CheckParams(Param[] ps, ResolveCtx ctx)
     {
         var seen = new HashSet<string>();
         foreach (var p in ps)
@@ -138,7 +153,7 @@ sealed class TypeResolver(
                 diag.Error(Codes.DuplicateName, ctx.File, p.Span, $"duplicate parameter '{p.Name}'");
     }
 
-    void CheckArgCount(MethodSig? sig, int argCount, string display, ResolveCtx ctx, TextSpan span)
+    private void CheckArgCount(MethodSig? sig, int argCount, string display, ResolveCtx ctx, TextSpan span)
     {
         if (sig != null && sig.Params.Count != argCount)
             diag.Error(Codes.WrongArgCount, ctx.File, span,
@@ -146,11 +161,7 @@ sealed class TypeResolver(
     }
 
     #region Overload resolution
-    /// <summary>
-    /// Picks our best-matching overload for the given args, or emits an error
-    /// diagnostic when no overload matches or multiple overloads tie.
-    /// </summary>
-    Symbol? ChooseOverload(IReadOnlyList<Symbol> cands, Symbol? primary,
+    private Symbol? ChooseOverload(IReadOnlyList<Symbol> cands, Symbol? primary,
                            List<IrExpr> args, string display, ResolveCtx ctx, TextSpan span)
     {
         if (cands.Count <= 1)
@@ -182,7 +193,7 @@ sealed class TypeResolver(
     /// Computes the total conversion cost for matching the given argument list to the signature.
     /// Returns null when the argument count or any individual argument type is incompatible.
     /// </summary>
-    int? MatchCost(MethodSig sig, List<IrExpr> args)
+    private int? MatchCost(MethodSig sig, List<IrExpr> args)
     {
         if (sig.Params.Count != args.Count) return null;
         int total = 0;
@@ -196,7 +207,7 @@ sealed class TypeResolver(
     }
 
     // 0 = exact, 1 = widening numeric, 2 = narrowing numeric, null = incompatible.
-    static int? ArgConvCost(IrExpr arg, IrType to)
+    private static int? ArgConvCost(IrExpr arg, IrType to)
     {
         var from = arg.Type;
         if (arg is IrLitNull) return to is IrClassRef or IrPtrType ? 0 : null;
@@ -210,19 +221,22 @@ sealed class TypeResolver(
         return null;
     }
 
-    static int NumRank(IrType t) => t is IrPrimType p ? p.CName switch
+    private static int NumRank(IrType t)
     {
-        "bool" => 1,
-        "char" or "sbyte" or "byte" => 2,
-        "short" or "ushort" => 3,
-        "int" or "uint" => 4,
-        "int64" or "uint64" or "usize" or "uintptr" => 5,
-        "float" => 6,
-        "double" => 7,
-        _ => 4
-    } : 4;
+        return t is IrPrimType p ? p.CName switch
+        {
+            "bool" => 1,
+            "char" or "sbyte" or "byte" => 2,
+            "short" or "ushort" => 3,
+            "int" or "uint" => 4,
+            "int64" or "uint64" or "usize" or "uintptr" => 5,
+            "float" => 6,
+            "double" => 7,
+            _ => 4
+        } : 4;
+    }
 
-    static string DescribeArgs(List<IrExpr> args)
+    private static string DescribeArgs(List<IrExpr> args)
     {
         var names = new string[args.Count];
         for (int i = 0; i < args.Count; i++) names[i] = Describe(args[i].Type);
@@ -232,27 +246,30 @@ sealed class TypeResolver(
     #endregion
 
     #region Type compatibility
-    static bool SameType(IrType a, IrType b) => (a, b) switch
+    private static bool SameType(IrType a, IrType b)
     {
-        (IrVoidType, IrVoidType) => true,
-        (IrPrimType x, IrPrimType y) => x.CName == y.CName,
-        (IrClassRef x, IrClassRef y) => x.ClassName == y.ClassName,
-        (IrEnumType x, IrEnumType y) => x.Name == y.Name,
-        (IrPtrType x, IrPtrType y) => SameType(x.Inner, y.Inner),
-        (IrArrayType x, IrArrayType y) => x.Size == y.Size && SameType(x.Elem, y.Elem),
-        (IrResultType x, IrResultType y) => SameType(x.Inner, y.Inner),
-        (IrFuncPtrType x, IrFuncPtrType y) =>
-            SameType(x.Ret, y.Ret) && x.Params.Count == y.Params.Count
-            && x.Params.Zip(y.Params, SameType).All(v => v),
-        (IrUnionType x, IrUnionType y) => x.Name == y.Name,
-        _ => false
-    };
+        return (a, b) switch
+        {
+            (IrVoidType, IrVoidType) => true,
+            (IrPrimType x, IrPrimType y) => x.CName == y.CName,
+            (IrClassRef x, IrClassRef y) => x.ClassName == y.ClassName,
+            (IrEnumType x, IrEnumType y) => x.Name == y.Name,
+            (IrPtrType x, IrPtrType y) => SameType(x.Inner, y.Inner),
+            (IrArrayType x, IrArrayType y) => x.Size == y.Size && SameType(x.Elem, y.Elem),
+            (IrResultType x, IrResultType y) => SameType(x.Inner, y.Inner),
+            (IrFuncPtrType x, IrFuncPtrType y) =>
+                SameType(x.Ret, y.Ret) && x.Params.Count == y.Params.Count
+                && x.Params.Zip(y.Params, SameType).All(v => v),
+            (IrUnionType x, IrUnionType y) => x.Name == y.Name,
+            _ => false
+        };
+    }
 
     /// <summary>
     /// True when value's type is assignment-compatible with the target type, accounting for implicit
     /// numeric widening, null-to-reference, and pointer covariance.
     /// </summary>
-    static bool Assignable(IrExpr value, IrType to)
+    private static bool Assignable(IrExpr value, IrType to)
     {
         var from = value.Type;
         if (value is IrLitNull) return to is IrClassRef or IrPtrType or IrFuncPtrType;
@@ -268,30 +285,30 @@ sealed class TypeResolver(
         return false;
     }
 
-    static string Describe(IrType t) => t switch
+    private static string Describe(IrType t)
     {
-        IrVoidType => "void",
-        IrPrimType p => p.CName,
-        IrClassRef c => Mangler.DisplayName(c.ClassName),
-        IrPtrType p => Describe(p.Inner) + "*",
-        IrArrayType a => $"[{a.Size}]{Describe(a.Elem)}",
-        IrResultType r => "throws " + Describe(r.Inner),
-        IrFuncPtrType f => DescribeFuncPtr(f),
-        IrUnionType u => u.Name,
-        _ => t.ToCType()
-    };
+        return t switch
+        {
+            IrVoidType => "void",
+            IrPrimType p => p.CName,
+            IrClassRef c => Mangler.DisplayName(c.ClassName),
+            IrPtrType p => Describe(p.Inner) + "*",
+            IrArrayType a => $"[{a.Size}]{Describe(a.Elem)}",
+            IrResultType r => "throws " + Describe(r.Inner),
+            IrFuncPtrType f => DescribeFuncPtr(f),
+            IrUnionType u => u.Name,
+            _ => t.ToCType()
+        };
+    }
 
-    static string DescribeFuncPtr(IrFuncPtrType f)
+    private static string DescribeFuncPtr(IrFuncPtrType f)
     {
         var pnames = new string[f.Params.Count];
         for (int i = 0; i < f.Params.Count; i++) pnames[i] = Describe(f.Params[i]);
         return $"func({string.Join(", ", pnames)}) -> {Describe(f.Ret)}";
     }
 
-    /// <summary>
-    /// Reports a type-mismatch diagnostic when value can't be assigned to the target type.
-    /// </summary>
-    void CheckAssign(IrExpr value, IrType target, string what, ResolveCtx ctx, string code)
+    private void CheckAssign(IrExpr value, IrType target, string what, ResolveCtx ctx, string code)
     {
         if (value.Type is IrResultType || target is IrResultType) return;
         if (!Assignable(value, target))
@@ -302,13 +319,13 @@ sealed class TypeResolver(
     /// <summary>
     /// Emits an EmptyBlock warning when the resolved block has no statements.
     /// </summary>
-    void WarnIfEmpty(IrBlock blk, string what, ResolveCtx ctx, TextSpan span)
+    private void WarnIfEmpty(IrBlock blk, string what, ResolveCtx ctx, TextSpan span)
     {
         if (blk.Stmts.Count == 0)
             diag.Warn(Codes.EmptyBlock, ctx.File, span, $"empty '{what}' body");
     }
 
-    void CheckCondition(IrExpr c, ResolveCtx ctx)
+    private void CheckCondition(IrExpr c, ResolveCtx ctx)
     {
         if (c.Type is IrResultType) return;
         if (c.Type is not IrPrimType { CName: "bool" })
@@ -316,14 +333,14 @@ sealed class TypeResolver(
                 $"condition must be 'bool', got '{Describe(c.Type)}'");
     }
 
-    void CheckLValue(IrExpr target, ResolveCtx ctx)
+    private void CheckLValue(IrExpr target, ResolveCtx ctx)
     {
         if (target is IrVar or IrFieldLoad or IrIndex or IrDeref) return;
         diag.Error(Codes.NotAnLvalue, ctx.File, target.Span,
             "assignment target must be a variable, field, or element");
     }
 
-    void CheckCompound(string op, IrExpr target, IrExpr value, ResolveCtx ctx)
+    private void CheckCompound(string op, IrExpr target, IrExpr value, ResolveCtx ctx)
     {
         bool bitwise = op is "&=" or "|=" or "^=" or "<<=" or ">>=";
         bool okTarget = bitwise ? IsInteger(target.Type) : IsArith(target.Type);
@@ -340,7 +357,7 @@ sealed class TypeResolver(
     /// Validates that an explicit cast is valid: numeric, enum-to-int, or pointer (unsafe only).
     /// Reports an error for void, String, or class casts.
     /// </summary>
-    void CheckCast(IrExpr value, IrType to, ResolveCtx ctx)
+    private void CheckCast(IrExpr value, IrType to, ResolveCtx ctx)
     {
         var from = value.Type;
         if (SameType(from, to)) return;
@@ -362,7 +379,7 @@ sealed class TypeResolver(
             $"cannot cast '{Describe(from)}' to '{Describe(to)}'");
     }
 
-    static bool ComparableEq(IrExpr l, IrExpr r)
+    private static bool ComparableEq(IrExpr l, IrExpr r)
     {
         var a = l.Type; var b = r.Type;
         if (l is IrLitNull || r is IrLitNull)
@@ -379,32 +396,38 @@ sealed class TypeResolver(
     #endregion
 
     #region Control-flow analysis
-    static bool ReturnsList(IReadOnlyList<IrStmt> stmts) => stmts.Any(DefinitelyReturns);
-
-    static bool DefinitelyReturns(IrStmt s) => s switch
+    private static bool ReturnsList(IReadOnlyList<IrStmt> stmts)
     {
-        IrReturn => true,
-        IrThrow => true,
-        IrBlock b => ReturnsList(b.Stmts),
-        IrUnsafeBlock u => ReturnsList(u.Body.Stmts),
-        IrIf i => i.Else != null && DefinitelyReturns(i.Then) && DefinitelyReturns(i.Else),
-        IrWhile w => w.Cond is IrLitBool { Value: true },
-        IrTryCatch t => DefinitelyReturns(t.Try) && DefinitelyReturns(t.Catch),
-        IrSwitch sw => sw.Default != null && sw.Cases.All(c => DefinitelyReturns(c.Body))
-                       && DefinitelyReturns(sw.Default),
-        IrMatch ms => ms.Cases.All(c => DefinitelyReturns(c.Body))
-                      && (ms.Default == null || DefinitelyReturns(ms.Default)),
-        _ => false
-    };
+        return stmts.Any(DefinitelyReturns);
+    }
 
-    void CheckMissingReturn(IrBlock? body, IrType ret, bool isThrows, TextSpan span, string display, ResolveCtx ctx)
+    private static bool DefinitelyReturns(IrStmt s)
+    {
+        return s switch
+        {
+            IrReturn => true,
+            IrThrow => true,
+            IrBlock b => ReturnsList(b.Stmts),
+            IrUnsafeBlock u => ReturnsList(u.Body.Stmts),
+            IrIf i => i.Else != null && DefinitelyReturns(i.Then) && DefinitelyReturns(i.Else),
+            IrWhile w => w.Cond is IrLitBool { Value: true },
+            IrTryCatch t => DefinitelyReturns(t.Try) && DefinitelyReturns(t.Catch),
+            IrSwitch sw => sw.Default != null && sw.Cases.All(c => DefinitelyReturns(c.Body))
+                           && DefinitelyReturns(sw.Default),
+            IrMatch ms => ms.Cases.All(c => DefinitelyReturns(c.Body))
+                          && (ms.Default == null || DefinitelyReturns(ms.Default)),
+            _ => false
+        };
+    }
+
+    private void CheckMissingReturn(IrBlock? body, IrType ret, bool isThrows, TextSpan span, string display, ResolveCtx ctx)
     {
         if (body == null || isThrows || ret is IrVoidType || ret is IrResultType) return;
         if (!ReturnsList(body.Stmts))
             diag.Error(Codes.MissingReturn, ctx.File, span, $"'{display}' must return '{Describe(ret)}' on every path");
     }
 
-    void CheckBodyQuality(IrBlock body, IrType ret, TextSpan span, ResolveCtx ctx)
+    private void CheckBodyQuality(IrBlock body, IrType ret, TextSpan span, ResolveCtx ctx)
     {
         if (ret is IrVoidType && body.Stmts.Count > 0 && body.Stmts[^1] is IrReturn { Value: null })
             diag.Warn(Codes.RedundantReturn, ctx.File, span, "redundant trailing 'return;'");
@@ -527,14 +550,14 @@ sealed class TypeResolver(
     #endregion
 
     #region Access and throws validation
-    void CheckMemberAccess(string owner, string member, ResolveCtx ctx, TextSpan span)
+    private void CheckMemberAccess(string owner, string member, ResolveCtx ctx, TextSpan span)
     {
         if (sym.IsPrivateMember(owner, member) && ctx.CurClass != owner)
             diag.Error(Codes.PrivateMember, ctx.File, span,
                 $"'{Mangler.DisplayName(owner)}.{member}' is private and cannot be accessed from outside '{Mangler.DisplayName(owner)}'");
     }
 
-    void CheckThrowsHandled(ResolveCtx ctx, TextSpan span)
+    private void CheckThrowsHandled(ResolveCtx ctx, TextSpan span)
     {
         if (!ctx.InTry && !ctx.InThrowsFunc)
             diag.Error(Codes.ThrowsOutsideTry, ctx.File, span,
@@ -545,7 +568,7 @@ sealed class TypeResolver(
     /// Reports ThrowsOutsideTry when a throwing call is nested inside a non-statement expression. The
     /// allowRoot flag permits the call itself at the top of the expression tree.
     /// </summary>
-    void ForbidNestedThrows(IrExpr? e, ResolveCtx ctx, bool allowRoot)
+    private void ForbidNestedThrows(IrExpr? e, ResolveCtx ctx, bool allowRoot)
     {
         if (e == null) return;
         if (!allowRoot && e is IrThrowsCall or IrThrowsInstanceCall)
@@ -604,22 +627,25 @@ sealed class TypeResolver(
     #endregion
 
     #region IR utilities
-    static bool IsPure(IrExpr e) => e switch
+    private static bool IsPure(IrExpr e)
     {
-        IrLitInt or IrLitChar or IrLitFloat or IrLitBool or IrLitString or IrLitNull
-            or IrEnumConst or IrVar or IrSelfExpr or IrFuncRef or IrSizeof or IrDefault => true,
-        IrFieldLoad fl => IsPure(fl.Obj),
-        IrIndex ix => IsPure(ix.Obj) && IsPure(ix.Idx),
-        IrUnionField uf => IsPure(uf.Union),
-        IrUnaryOp u => IsPure(u.Operand),
-        IrBinOp b => IsPure(b.Left) && IsPure(b.Right),
-        IrCast c => IsPure(c.Value),
-        IrAddrOf a => IsPure(a.Target),
-        IrDeref d => IsPure(d.Ptr),
-        _ => false
-    };
+        return e switch
+        {
+            IrLitInt or IrLitChar or IrLitFloat or IrLitBool or IrLitString or IrLitNull
+                or IrEnumConst or IrVar or IrSelfExpr or IrFuncRef or IrSizeof or IrDefault => true,
+            IrFieldLoad fl => IsPure(fl.Obj),
+            IrIndex ix => IsPure(ix.Obj) && IsPure(ix.Idx),
+            IrUnionField uf => IsPure(uf.Union),
+            IrUnaryOp u => IsPure(u.Operand),
+            IrBinOp b => IsPure(b.Left) && IsPure(b.Right),
+            IrCast c => IsPure(c.Value),
+            IrAddrOf a => IsPure(a.Target),
+            IrDeref d => IsPure(d.Ptr),
+            _ => false
+        };
+    }
 
-    IrExpr HoistIfImpure(IrExpr e, string prefix, List<IrStmt> stmts)
+    private IrExpr HoistIfImpure(IrExpr e, string prefix, List<IrStmt> stmts)
     {
         if (IsPure(e)) return e;
         string name = Tmp(prefix);
@@ -631,13 +657,12 @@ sealed class TypeResolver(
     /// Collapses a statement list to a single statement when the list has exactly one entry, avoiding
     /// an unnecessary nested block in the common case.
     /// </summary>
-    static IrStmt Seq(List<IrStmt> stmts, TextSpan span) =>
-        stmts.Count == 1 ? stmts[0] with { Span = span } : new IrBlock(stmts) { Span = span };
+    private static IrStmt Seq(List<IrStmt> stmts, TextSpan span)
+    {
+        return stmts.Count == 1 ? stmts[0] with { Span = span } : new IrBlock(stmts) { Span = span };
+    }
 
-    /// <summary>
-    /// Computes the common type for two ternary arms, or null when they can't be unified.
-    /// </summary>
-    static IrType? UnifyTernary(IrExpr a, IrExpr b)
+    private static IrType? UnifyTernary(IrExpr a, IrExpr b)
     {
         if (a is IrLitNull && b is IrLitNull) return null;
         if (a is IrLitNull) return b.Type is IrClassRef or IrPtrType ? b.Type : null;
@@ -652,7 +677,7 @@ sealed class TypeResolver(
         return null;
     }
 
-    static IrExpr CoerceTo(IrExpr e, IrType t)
+    private static IrExpr CoerceTo(IrExpr e, IrType t)
     {
         if (e is IrLitNull) return new IrLitNull(t) { Span = e.Span };
         if (SameType(e.Type, t)) return e;
@@ -664,7 +689,7 @@ sealed class TypeResolver(
     /// Coerces an expression to the expected type, currently narrowing fixed-array literal element
     /// types when the destination declares a specific element type.
     /// </summary>
-    IrExpr Coerce(IrExpr e, IrType expected, ResolveCtx ctx)
+    private IrExpr Coerce(IrExpr e, IrType expected, ResolveCtx ctx)
     {
         if (expected is IrArrayType at && e is IrArrayLit lit && lit.Elems.Count == at.Size)
         {
@@ -678,7 +703,7 @@ sealed class TypeResolver(
         return e;
     }
 
-    string Intrinsic(string role, ResolveCtx ctx, TextSpan span)
+    private string Intrinsic(string role, ResolveCtx ctx, TextSpan span)
     {
         var n = sym.IntrinsicOrNull(role);
         if (n != null) return n;
@@ -690,7 +715,7 @@ sealed class TypeResolver(
     /// Coerces an expression to string by dispatching to the appropriate stringify intrinsic or the
     /// class's ToString method. Reports a diagnostic when no conversion is available.
     /// </summary>
-    IrExpr EnsureString(IrExpr e, ResolveCtx ctx)
+    private IrExpr EnsureString(IrExpr e, ResolveCtx ctx)
     {
         if (e.Type.IsString) return e;
         if (e.Type.IsFloat)
@@ -711,30 +736,33 @@ sealed class TypeResolver(
     /// Extracts the class name from a class-reference type, or null for non-class types. Follows one
     /// level of pointer indirection for pointer-to-class patterns.
     /// </summary>
-    static string? ClassNameOf(IrType t) => t switch
+    private static string? ClassNameOf(IrType t)
     {
-        IrClassRef cr => cr.ClassName,
-        IrPtrType pt => ClassNameOf(pt.Inner),
-        _ => null
-    };
+        return t switch
+        {
+            IrClassRef cr => cr.ClassName,
+            IrPtrType pt => ClassNameOf(pt.Inner),
+            _ => null
+        };
+    }
 
     #endregion
 
     #region Scope stack
-    /// <summary>
-    /// Maintains the chain of lexical scopes for variable declarations, tracking ref parameters.
-    /// </summary>
-    sealed class ScopeStack
+    private sealed class ScopeStack
     {
-        readonly ScopeStack? _parent;
-        readonly Dictionary<string, IrType> _vars;
-        readonly HashSet<string> _refs;
+        private readonly ScopeStack? _parent;
+        private readonly Dictionary<string, IrType> _vars;
+        private readonly HashSet<string> _refs;
 
-        public ScopeStack() { _parent = null; _vars = new(); _refs = new(); }
+        public ScopeStack() { _parent = null; _vars = []; _refs = []; }
 
-        ScopeStack(ScopeStack parent) { _parent = parent; _vars = new(); _refs = new(); }
+        private ScopeStack(ScopeStack parent) { _parent = parent; _vars = []; _refs = []; }
 
-        public ScopeStack Push() => new(this);
+        public ScopeStack Push()
+        {
+            return new(this);
+        }
 
         /// <summary>
         /// Declares a variable with the given name and type in the current scope. When isRef is true, the
@@ -746,7 +774,10 @@ sealed class TypeResolver(
             if (isRef) _refs.Add(name);
         }
 
-        public bool DeclaredHere(string name) => _vars.ContainsKey(name);
+        public bool DeclaredHere(string name)
+        {
+            return _vars.ContainsKey(name);
+        }
 
         public IrType? Lookup(string name)
         {
@@ -770,7 +801,7 @@ sealed class TypeResolver(
     /// Immutable resolution context that flows through the AST walk, carrying the current file, realm,
     /// class, function, and loop/unsafe/try depth information.
     /// </summary>
-    readonly record struct ResolveCtx(
+    private readonly record struct ResolveCtx(
         string File,
         string Context,
         string CurClass,
@@ -784,33 +815,69 @@ sealed class TypeResolver(
         ScopeStack Scope,
         bool InDefer = false)
     {
-        public ResolveCtx WithClass(string c) => this with { CurClass = c };
+        public ResolveCtx WithClass(string c)
+        {
+            return this with { CurClass = c };
+        }
 
-        public ResolveCtx WithFunc(string f) => this with { CurFunc = f };
+        public ResolveCtx WithFunc(string f)
+        {
+            return this with { CurFunc = f };
+        }
 
-        public ResolveCtx WithStatic(bool s) => this with { InStatic = s };
+        public ResolveCtx WithStatic(bool s)
+        {
+            return this with { InStatic = s };
+        }
 
-        public ResolveCtx WithUnsafe(bool u) => this with { InUnsafe = u };
+        public ResolveCtx WithUnsafe(bool u)
+        {
+            return this with { InUnsafe = u };
+        }
 
-        public ResolveCtx WithTry(string label) => this with { InTry = true, CatchLabel = label };
+        public ResolveCtx WithTry(string label)
+        {
+            return this with { InTry = true, CatchLabel = label };
+        }
 
-        public ResolveCtx WithThrowsFunc(bool t) => this with { InThrowsFunc = t };
+        public ResolveCtx WithThrowsFunc(bool t)
+        {
+            return this with { InThrowsFunc = t };
+        }
 
-        public ResolveCtx WithContext(string ctx) => this with { Context = ctx };
+        public ResolveCtx WithContext(string ctx)
+        {
+            return this with { Context = ctx };
+        }
 
-        public ResolveCtx WithDefer() => this with { InDefer = true };
+        public ResolveCtx WithDefer()
+        {
+            return this with { InDefer = true };
+        }
 
-        public ResolveCtx PushScope() => this with { Scope = Scope.Push() };
+        public ResolveCtx PushScope()
+        {
+            return this with { Scope = Scope.Push() };
+        }
     }
 
     #endregion
 
     #region Type predicates
-    static bool IsNum(IrType t) => t.IsNumeric || t.IsFloat;
+    private static bool IsNum(IrType t)
+    {
+        return t.IsNumeric || t.IsFloat;
+    }
 
-    static bool IsArith(IrType t) => IsNum(t) && t is not IrPrimType { CName: "bool" };
+    private static bool IsArith(IrType t)
+    {
+        return IsNum(t) && t is not IrPrimType { CName: "bool" };
+    }
 
-    static bool IsInteger(IrType t) => t.IsNumeric && t is not IrPrimType { CName: "bool" };
+    private static bool IsInteger(IrType t)
+    {
+        return t.IsNumeric && t is not IrPrimType { CName: "bool" };
+    }
 
     #endregion
 
@@ -835,7 +902,7 @@ sealed class TypeResolver(
         return module;
     }
 
-    void CollectFuncTemplates(TopLevel[] items, string context, string file)
+    private void CollectFuncTemplates(TopLevel[] items, string context, string file)
     {
         foreach (var item in items)
             switch (item)
@@ -849,14 +916,14 @@ sealed class TypeResolver(
             }
     }
 
-    (NativeSection, Visibility) Unknown(string target, ResolveCtx ctx, TextSpan span)
+    private (NativeSection, Visibility) Unknown(string target, ResolveCtx ctx, TextSpan span)
     {
         diag.Error(Codes.UnknownPreambleTarget, ctx.File, span,
             $"unknown @preamble target '{target}'; expected 'boot', 'kernel', or 'user'");
         return (NativeSection.Preamble, Visibility.Shared);
     }
 
-    void ResolveTop(TopLevel item, ResolveCtx ctx, IrModule module)
+    private void ResolveTop(TopLevel item, ResolveCtx ctx, IrModule module)
     {
         switch (item)
         {
@@ -917,12 +984,15 @@ sealed class TypeResolver(
         }
     }
 
-    static Visibility VisOf(string ctx) => ctx switch
+    private static Visibility VisOf(string ctx)
     {
-        "kernel" => Visibility.Kernel,
-        "user" => Visibility.User,
-        _ => Visibility.Shared
-    };
+        return ctx switch
+        {
+            "kernel" => Visibility.Kernel,
+            "user" => Visibility.User,
+            _ => Visibility.Shared
+        };
+    }
 
     #endregion
 
@@ -931,13 +1001,16 @@ sealed class TypeResolver(
     /// Converts a Gata type string to its IR type. Returns IrVoidType for null or "void". Handles
     /// function types, fixed-array types, pointer types, primitives, enums, unions, and classes.
     /// </summary>
-    public IrType ResolveType(string? t) => ResolveType(t.AsSpan());
+    public IrType ResolveType(string? t)
+    {
+        return ResolveType(t.AsSpan());
+    }
 
     /// <summary>
     /// Converts a Gata type span to its IR type. Returns IrVoidType for null or "void". Handles
     /// function types, fixed-array types, pointer types, primitives, enums, unions, and classes.
     /// </summary>
-    IrType ResolveType(ReadOnlySpan<char> t)
+    private IrType ResolveType(ReadOnlySpan<char> t)
     {
         if (t.IsEmpty || t.Equals("void", StringComparison.Ordinal)) return IrType.Void;
         if (t.StartsWith("func("))
@@ -972,7 +1045,7 @@ sealed class TypeResolver(
 
     #region Declaration resolvers
 
-    IrClass ResolveClass(ClassDecl cd, ResolveCtx ctx)
+    private IrClass ResolveClass(ClassDecl cd, ResolveCtx ctx)
     {
         bool lib = ctx.Context == "none";
         var vis = VisOf(ctx.Context);
@@ -1019,7 +1092,7 @@ sealed class TypeResolver(
             Keep: cd.Annotations.Any(a => a is KeepAnnotation));
     }
 
-    IrFunction ResolveMethod(string cls, MethodDecl md, ResolveCtx ctx, bool lib, Visibility vis, bool isModule)
+    private IrFunction ResolveMethod(string cls, MethodDecl md, ResolveCtx ctx, bool lib, Visibility vis, bool isModule)
     {
         bool isStatic = md.Modifiers.Contains("static") || isModule;
         if (!md.Throws) CheckType(md.ReturnType, ctx, md.Span, allowVoid: true);
@@ -1046,7 +1119,7 @@ sealed class TypeResolver(
             cls, body, nk, nu, [..md.Annotations]);
     }
 
-    IrOperator ResolveOperator(string cls, OperatorDecl od, ResolveCtx ctx, bool lib, Visibility vis)
+    private IrOperator ResolveOperator(string cls, OperatorDecl od, ResolveCtx ctx, bool lib, Visibility vis)
     {
         CheckType(od.ReturnType, ctx, od.Span, allowVoid: true);
         foreach (var p in od.Params) CheckType(p.Type, ctx, p.Span);
@@ -1070,7 +1143,7 @@ sealed class TypeResolver(
         return new IrOperator(od.Op, cname, ret, pars, cls, lib, vis, body, nk, nu);
     }
 
-    IrFunction ResolveFreeFunc(FuncDecl fd, ResolveCtx ctx)
+    private IrFunction ResolveFreeFunc(FuncDecl fd, ResolveCtx ctx)
     {
         bool lib = ctx.Context == "none";
         var vis = VisOf(ctx.Context);
@@ -1099,14 +1172,17 @@ sealed class TypeResolver(
             null, body, nk, nu, [..fd.Annotations]);
     }
 
-    (IrBlock? Body, string? Kernel, string? User) ResolveBodyOrNative(MethodBody b, ResolveCtx ctx, IrType ret) => b switch
+    private (IrBlock? Body, string? Kernel, string? User) ResolveBodyOrNative(MethodBody b, ResolveCtx ctx, IrType ret)
     {
-        NativeMethodBody nmb => (null, nmb.Native.KernelC, nmb.Native.UserC),
-        BlockBody bb => (ResolveBlock(bb.Block, ctx, ret), null, null),
-        _ => (null, null, null)
-    };
+        return b switch
+        {
+            NativeMethodBody nmb => (null, nmb.Native.KernelC, nmb.Native.UserC),
+            BlockBody bb => (ResolveBlock(bb.Block, ctx, ret), null, null),
+            _ => (null, null, null)
+        };
+    }
 
-    IrProcess ResolveProcess(ProcessDecl pd, ResolveCtx ctx)
+    private IrProcess ResolveProcess(ProcessDecl pd, ResolveCtx ctx)
     {
         var vis = VisOf(ctx.Context);
         var threads = new List<IrThread>(pd.Threads.Length);
@@ -1123,7 +1199,7 @@ sealed class TypeResolver(
     /// Resolves a thread entry function declaration, checking parameter types and building the IR
     /// body. Applies CheckBodyQuality so unused-variable warnings are emitted for entry code.
     /// </summary>
-    IrFunction ResolveThreadEntry(string fullName, EntryFuncDecl ef, ResolveCtx ctx, Visibility vis)
+    private IrFunction ResolveThreadEntry(string fullName, EntryFuncDecl ef, ResolveCtx ctx, Visibility vis)
     {
         foreach (var p in ef.Params) CheckType(p.Type, ctx, p.Span);
         CheckParams(ef.Params, ctx);
@@ -1148,7 +1224,7 @@ sealed class TypeResolver(
     /// argument types, mangling the name, and queuing the instantiation for resolution after the main
     /// pass completes.
     /// </summary>
-    IrExpr ResolveGenericCall(
+    private IrExpr ResolveGenericCall(
         (FuncDecl Decl, string File, string Context) t,
         List<IrExpr> args, ResolveCtx ctx, TextSpan span, Expr[]? astArgs = null)
     {
@@ -1192,7 +1268,7 @@ sealed class TypeResolver(
     /// Resolves every generic free-function instantiation queued during the main pass, substituting
     /// concrete type bindings and registering the result in the module.
     /// </summary>
-    void DrainGenericInstances(IrModule module)
+    private void DrainGenericInstances(IrModule module)
     {
         while (_genQ.Count > 0)
         {
@@ -1208,7 +1284,7 @@ sealed class TypeResolver(
         }
     }
 
-    IrExpr? TryResolveArcIntrinsic(string name, List<IrExpr> args, ResolveCtx ctx, TextSpan span)
+    private IrExpr? TryResolveArcIntrinsic(string name, List<IrExpr> args, ResolveCtx ctx, TextSpan span)
     {
         var fsym = sym.LookupFreeFunc(name);
         if (fsym == null || !FuncInScope(fsym)) return null;
@@ -1228,9 +1304,12 @@ sealed class TypeResolver(
         return IsManagedRef(a.Type) ? new IrStaticCall(fsym.CName, IrType.Void, [a]) : new IrCast(IrType.Void, a);
     }
 
-    bool IsManagedRef(IrType t) => t is IrClassRef cr && sym.IsClass(cr.ClassName) && !sym.Modules.Contains(cr.ClassName);
+    private bool IsManagedRef(IrType t)
+    {
+        return t is IrClassRef cr && sym.IsClass(cr.ClassName) && !sym.Modules.Contains(cr.ClassName);
+    }
 
-    IrEnum ResolveEnum(EnumDecl ed, ResolveCtx ctx)
+    private IrEnum ResolveEnum(EnumDecl ed, ResolveCtx ctx)
     {
         var members = new List<(string, string?)>();
         foreach (var m in ed.Members)
@@ -1250,7 +1329,7 @@ sealed class TypeResolver(
     /// Resolves a union declaration to its IR form. Variant fields must be unmanaged value types;
     /// class references are rejected.
     /// </summary>
-    IrUnion ResolveUnion(UnionDecl ud, ResolveCtx ctx)
+    private IrUnion ResolveUnion(UnionDecl ud, ResolveCtx ctx)
     {
         var variants = new List<IrUnionVariant>();
         foreach (var v in ud.Variants)
@@ -1276,7 +1355,7 @@ sealed class TypeResolver(
     /// <summary>
     /// Resolves a block by pushing a new scope, resolving all statements, and warning on unreachable code.
     /// </summary>
-    IrBlock ResolveBlock(Block b, ResolveCtx ctx, IrType retType)
+    private IrBlock ResolveBlock(Block b, ResolveCtx ctx, IrType retType)
     {
         var inner = ctx.PushScope();
         var stmts = new List<IrStmt>();
@@ -1290,7 +1369,7 @@ sealed class TypeResolver(
         return new IrBlock(stmts) { Span = b.Span };
     }
 
-    IrStmt ResolveStmt(Stmt s, ResolveCtx ctx, IrType retType)
+    private IrStmt ResolveStmt(Stmt s, ResolveCtx ctx, IrType retType)
     {
         var r = ResolveStmtCore(s, ctx, retType);
         return r.Span.IsNone ? r with { Span = s.Span } : r;
@@ -1300,7 +1379,7 @@ sealed class TypeResolver(
     /// Core statement resolver. Handles all statement forms: native blocks, let declarations,
     /// assignments, control flow, loops, try/catch, defer, match, switch, and panic/debug/throw.
     /// </summary>
-    IrStmt ResolveStmtCore(Stmt s, ResolveCtx ctx, IrType retType)
+    private IrStmt ResolveStmtCore(Stmt s, ResolveCtx ctx, IrType retType)
     {
         switch (s)
         {
@@ -1461,14 +1540,14 @@ sealed class TypeResolver(
     /// Wraps a single statement in an IrBlock, pushing a new scope. When the statement is already a
     /// Block, resolves it directly without double-wrapping.
     /// </summary>
-    IrBlock WrapBlock(Stmt s, ResolveCtx ctx, IrType retType)
+    private IrBlock WrapBlock(Stmt s, ResolveCtx ctx, IrType retType)
     {
         if (s is Block b) return ResolveBlock(b, ctx, retType);
         var inner = ctx.PushScope();
         return new IrBlock([ResolveStmt(s, inner, retType)]) { Span = s.Span };
     }
 
-    IrStmt ResolveFor(ForStmt fs, ResolveCtx ctx, IrType retType)
+    private IrStmt ResolveFor(ForStmt fs, ResolveCtx ctx, IrType retType)
     {
         var fctx = ctx.PushScope() with { LoopDepth = ctx.LoopDepth + 1 };
         IrStmt? init = null;
@@ -1493,7 +1572,7 @@ sealed class TypeResolver(
         return new IrFor(init, cond, step, body);
     }
 
-    IrStmt ResolveForIn(ForInStmt fi, ResolveCtx ctx, IrType retType)
+    private IrStmt ResolveForIn(ForInStmt fi, ResolveCtx ctx, IrType retType)
     {
         var collection = ResolveExpr(fi.Collection, ctx);
         ForbidNestedThrows(collection, ctx, allowRoot: false);
@@ -1538,7 +1617,7 @@ sealed class TypeResolver(
         return new IrForIn(fi.Var, elemType, lenCName, getCName, collection, body);
     }
 
-    IrStmt ResolveSwitch(SwitchStmt sw, ResolveCtx ctx, IrType retType)
+    private IrStmt ResolveSwitch(SwitchStmt sw, ResolveCtx ctx, IrType retType)
     {
         var scrut = ResolveExpr(sw.Scrutinee, ctx);
         ForbidNestedThrows(scrut, ctx, allowRoot: false);
@@ -1570,7 +1649,7 @@ sealed class TypeResolver(
     /// Resolves a match statement on a union scrutinee, binding each variant's fields into scope and
     /// checking exhaustiveness unless a default case is present.
     /// </summary>
-    IrStmt ResolveMatch(MatchStmt ms, ResolveCtx ctx, IrType retType)
+    private IrStmt ResolveMatch(MatchStmt ms, ResolveCtx ctx, IrType retType)
     {
         var scrut = ResolveExpr(ms.Scrutinee, ctx);
         ForbidNestedThrows(scrut, ctx, allowRoot: false);
@@ -1628,7 +1707,7 @@ sealed class TypeResolver(
         return new IrMatch(scrut, ut, cases, def);
     }
 
-    IrStmt ResolveTryCatch(TryCatchStmt tc, ResolveCtx ctx, IrType retType)
+    private IrStmt ResolveTryCatch(TryCatchStmt tc, ResolveCtx ctx, IrType retType)
     {
         int seq = _lbl++;
         var tctx = ctx.WithTry($"_catch_{seq}");
@@ -1641,7 +1720,7 @@ sealed class TypeResolver(
     /// Resolves a let declaration: infers or checks its type, resolves the initializer, checks
     /// assignability, and declares the variable in the current scope.
     /// </summary>
-    IrDeclVar ResolveLet(LetStmt ls, ResolveCtx ctx)
+    private IrDeclVar ResolveLet(LetStmt ls, ResolveCtx ctx)
     {
         IrType type;
         IrExpr? init = ls.Init != null ? ResolveExpr(ls.Init, ctx) : null;
@@ -1675,7 +1754,7 @@ sealed class TypeResolver(
     #endregion
 
     #region Expression resolvers
-    IrExpr ResolveExpr(Expr e, ResolveCtx ctx)
+    private IrExpr ResolveExpr(Expr e, ResolveCtx ctx)
     {
         var r = ResolveExprCore(e, ctx);
         return r.Span.IsNone ? r with { Span = e.Span } : r;
@@ -1685,7 +1764,7 @@ sealed class TypeResolver(
     /// Core expression resolver. Handles literals, identifiers, casts, postfix, unary, and binary
     /// expressions. Additional expression forms added in later commits.
     /// </summary>
-    IrExpr ResolveExprCore(Expr e, ResolveCtx ctx)
+    private IrExpr ResolveExprCore(Expr e, ResolveCtx ctx)
     {
         switch (e)
         {
@@ -1766,7 +1845,7 @@ sealed class TypeResolver(
         }
     }
 
-    IrExpr ResolveUnary(UnaryExpr un, ResolveCtx ctx)
+    private IrExpr ResolveUnary(UnaryExpr un, ResolveCtx ctx)
     {
         var operand = ResolveExpr(un.Operand, ctx);
         if (un.Op == "!" && operand.Type is not IrPrimType { CName: "bool" })
@@ -1786,7 +1865,7 @@ sealed class TypeResolver(
     /// Resolves a binary expression. Handles string concatenation, operator overloading, pointer
     /// arithmetic, logical, equality, relational, bitwise, and arithmetic operators.
     /// </summary>
-    IrExpr ResolveBin(BinExpr be, ResolveCtx ctx)
+    private IrExpr ResolveBin(BinExpr be, ResolveCtx ctx)
     {
         var left = ResolveExpr(be.Left, ctx);
         var right = ResolveExpr(be.Right, ctx);
@@ -1851,11 +1930,7 @@ sealed class TypeResolver(
         return new IrBinOp(be.Op, left, right, t);
     }
 
-    /// <summary>
-    /// Parses an integer literal lexeme into its bit pattern, IR type, and optional verbatim C text.
-    /// Returns false when the magnitude doesn't fit in 64 bits.
-    /// </summary>
-    static bool TryParseIntLit(ReadOnlySpan<char> raw, out long v, out IrType type, out string? ctext)
+    private static bool TryParseIntLit(ReadOnlySpan<char> raw, out long v, out IrType type, out string? ctext)
     {
         v = 0; type = IrType.Int; ctext = null;
 
@@ -1898,14 +1973,16 @@ sealed class TypeResolver(
         return true;
     }
 
-    static IrPrimType FloatLitType(string raw) =>
-        raw.Length > 0 && raw[^1] is 'f' or 'F' ? IrType.Float : IrType.Double;
+    private static IrPrimType FloatLitType(string raw)
+    {
+        return raw.Length > 0 && raw[^1] is 'f' or 'F' ? IrType.Float : IrType.Double;
+    }
 
     /// <summary>
     /// Resolves a bare identifier expression to a variable reference, bool/null literal,
     /// self-expression, or class reference. Reports UndefinedVariable for unknown names.
     /// </summary>
-    IrExpr ResolveIdent(IdentExpr ie, ResolveCtx ctx)
+    private IrExpr ResolveIdent(IdentExpr ie, ResolveCtx ctx)
     {
         string name = ie.Name;
         if (name == "true")  return new IrLitBool(true);
@@ -1979,7 +2056,7 @@ sealed class TypeResolver(
         return new IrVar(name, IrType.Int);
     }
 
-    IrExpr ResolveMemberAccess(MemberAccessExpr ma, ResolveCtx ctx)
+    private IrExpr ResolveMemberAccess(MemberAccessExpr ma, ResolveCtx ctx)
     {
         // Enum member access like Color.Red - check our enum tables.
         if (ma.Object is IdentExpr eid && sym.IsEnum(eid.Name) && ctx.Scope.Lookup(eid.Name) == null)
@@ -2008,7 +2085,7 @@ sealed class TypeResolver(
         return new IrFieldLoad(obj, ma.Member, fieldType);
     }
 
-    void CoerceArgs(List<IrExpr> args, MethodSig? sig, ResolveCtx ctx, Expr[]? astArgs = null)
+    private void CoerceArgs(List<IrExpr> args, MethodSig? sig, ResolveCtx ctx, Expr[]? astArgs = null)
     {
         if (sig == null) return;
         for (int i = 0; i < args.Count && i < sig.Params.Count; i++)
@@ -2038,7 +2115,7 @@ sealed class TypeResolver(
     /// Resolves a call expression: member calls, bare free-function calls, sibling method calls,
     /// indirect function-pointer calls, and ARC intrinsics. Uses overload resolution throughout.
     /// </summary>
-    IrExpr ResolveCall(CallExpr ce, ResolveCtx ctx)
+    private IrExpr ResolveCall(CallExpr ce, ResolveCtx ctx)
     {
         // ref arguments are resolved as their plain target so type inference sees the real type;
         // ref/non-ref matching and address-of wrapping happen in CoerceArgs once the callee is known.
@@ -2117,7 +2194,7 @@ sealed class TypeResolver(
             return new IrInstanceCall(recv, Mangler.FreeFunc(ma.Member, [], false, false, false), IrType.Void, args);
         }
 
-        // bare call: check locals, free functions, then sibling methods we're in: name(args)
+        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: name(args)
         if (ce.Callee is IdentExpr id)
         {
             // local variable holding a function pointer shadows any free function of the same name
@@ -2198,7 +2275,7 @@ sealed class TypeResolver(
         return new IrLitInt(0);
     }
 
-    IrExpr ResolveIndirectCallArgs(IrExpr target, IrFuncPtrType fpt, List<IrExpr> args, ResolveCtx ctx,
+    private IrExpr ResolveIndirectCallArgs(IrExpr target, IrFuncPtrType fpt, List<IrExpr> args, ResolveCtx ctx,
         TextSpan span, Expr[]? astArgs = null)
     {
         if (args.Count != fpt.Params.Count)
@@ -2218,7 +2295,7 @@ sealed class TypeResolver(
         return new IrIndirectCall(target, fpt.Ret, args);
     }
 
-    IrExpr ResolveIndex(IndexExpr ix, ResolveCtx ctx)
+    private IrExpr ResolveIndex(IndexExpr ix, ResolveCtx ctx)
     {
         var obj = ResolveExpr(ix.Object, ctx);
         var idx = ResolveExpr(ix.Index, ctx);
@@ -2249,7 +2326,7 @@ sealed class TypeResolver(
     /// Resolves an indexed assignment, handling operator []= overloads with compound assignment
     /// hoisting, and plain fixed-array or pointer index targets.
     /// </summary>
-    IrStmt ResolveIndexAssign(IndexExpr ixt, AssignStmt asgn, ResolveCtx ctx)
+    private IrStmt ResolveIndexAssign(IndexExpr ixt, AssignStmt asgn, ResolveCtx ctx)
     {
         var obj = ResolveExpr(ixt.Object, ctx);
         var idx = ResolveExpr(ixt.Index, ctx);
@@ -2351,7 +2428,7 @@ sealed class TypeResolver(
     /// Resolves a new expression, validating the type is a class in scope and checking the constructor
     /// argument count. Handles collection initializers via ResolveCollectionInit.
     /// </summary>
-    IrExpr ResolveNew(NewExpr ne, ResolveCtx ctx)
+    private IrExpr ResolveNew(NewExpr ne, ResolveCtx ctx)
     {
         var args = new List<IrExpr>(ne.Args.Length);
         for (int i = 0; i < ne.Args.Length; i++)
@@ -2387,7 +2464,7 @@ sealed class TypeResolver(
         return new IrNew(ne.Type, args);
     }
 
-    IrExpr ResolveCollectionInit(NewExpr ne, List<IrExpr> ctorArgs, ResolveCtx ctx)
+    private IrExpr ResolveCollectionInit(NewExpr ne, List<IrExpr> ctorArgs, ResolveCtx ctx)
     {
         var add = sym.LookupMethod(ne.Type, "Add");
         if (add?.Sig == null)
@@ -2414,7 +2491,7 @@ sealed class TypeResolver(
         return new IrNewInit(ne.Type, ctorArgs, add.CName, inits);
     }
 
-    IrExpr ResolveArrayLit(ArrayLitExpr al, ResolveCtx ctx)
+    private IrExpr ResolveArrayLit(ArrayLitExpr al, ResolveCtx ctx)
     {
         if (al.Elems.Length == 0)
         {
@@ -2435,7 +2512,7 @@ sealed class TypeResolver(
         return new IrArrayLit(Arr(elemType, elems.Count), elems);
     }
 
-    IrExpr ResolveUnionConstruct(string unionName, string variant, List<IrExpr> args, ResolveCtx ctx, TextSpan span)
+    private IrExpr ResolveUnionConstruct(string unionName, string variant, List<IrExpr> args, ResolveCtx ctx, TextSpan span)
     {
         var variants = sym.UnionDef(unionName)!;
         int idx = variants.FindIndex(v => v.Name == variant);
@@ -2477,7 +2554,10 @@ sealed class TypeResolver(
             return true;
         }
 
-        public override bool Equals(object? obj) => obj is FuncPtrKey other && Equals(other);
+        public override bool Equals(object? obj)
+        {
+            return obj is FuncPtrKey other && Equals(other);
+        }
 
         public override int GetHashCode()
         {
