@@ -1,0 +1,131 @@
+namespace Appa;
+
+/// <summary>
+/// Reachability dead-code elimination pass that walks the call and type graph from all entry
+/// points and drops any class or free function that nothing reachable references. Runs after
+/// Desugar and before Ownership. Runtime roles the emitter inserts are seeded as roots. Classes
+/// and free functions marked @keep are exempt regardless of reachability.
+/// </summary>
+internal sealed class Dce(IrModule m) : IrWalker
+{
+    private readonly record struct UnitKey(string Name, bool IsFunction);
+
+    private readonly Dictionary<string, UnitKey> _unitOf = new();
+    private readonly Dictionary<string, IrClass> _classes = new();
+    private readonly Dictionary<string, IrFunction> _funcs = new();
+    private readonly HashSet<UnitKey> _live = [];
+    private readonly Queue<UnitKey> _work = new();
+
+
+    private void Root(UnitKey unit) { if (_live.Add(unit)) _work.Enqueue(unit); }
+    private void Ref(string cname) { if (_unitOf.TryGetValue(cname, out var u)) Root(u); }
+
+    /// <summary>
+    /// Runs the DCE pass and returns a new IrModule containing only reachable classes and free functions.
+    /// </summary>
+    public IrModule Run()
+    {
+        foreach (var c in m.Classes)
+        {
+            _classes[c.Name] = c;
+            var classKey = new UnitKey(c.Name, false);
+            foreach (var mm in c.Methods) _unitOf[mm.CName] = classKey;
+            foreach (var o in c.Operators) _unitOf[o.CName] = classKey;
+        }
+        foreach (var f in m.FreeFunctions)
+        {
+            _unitOf[f.CName] = new UnitKey(f.CName, true);
+            _funcs[f.CName] = f;
+        }
+
+        foreach (var f in m.FreeFunctions) if (f.IsEntry) Root(new UnitKey(f.CName, true));
+        foreach (var p in m.Processes)
+            foreach (var t in p.Threads)
+                if (t.EntryFunc is { } e) MarkFunc(e);
+        foreach (var role in new[] { Roles.Alloc, Roles.Retain, Roles.Release, Roles.ObjInit })
+            if (m.Symbols.IntrinsicOrNull(role) is { } cn) Ref(cn);
+
+        // @keep is the explicit escape hatch for symbols reachable only through native text.
+        foreach (var c in m.Classes) if (c.Keep) Root(new UnitKey(c.Name, false));
+        foreach (var f in m.FreeFunctions) if (f.Annotations.Any(a => a is KeepAnnotation)) Root(new UnitKey(f.CName, true));
+
+        while (_work.Count > 0) ScanUnit(_work.Dequeue());
+
+        return m with
+        {
+            Classes = m.Classes.Where(c => _live.Contains(new UnitKey(c.Name, false))).ToList(),
+            FreeFunctions = m.FreeFunctions.Where(f => f.IsEntry || _live.Contains(new UnitKey(f.CName, true))).ToList(),
+        };
+    }
+
+    private void ScanUnit(UnitKey unit)
+    {
+        if (unit.IsFunction) { if (_funcs.TryGetValue(unit.Name, out var f)) MarkFunc(f); return; }
+        if (_classes.TryGetValue(unit.Name, out var c)) MarkClass(c);
+    }
+
+    private void MarkClass(IrClass c)
+    {
+        foreach (var f in c.Fields) MarkType(f.Type);
+        foreach (var e in c.FieldInits.Values) WalkExpr(e);
+        foreach (var mm in c.Methods) MarkFunc(mm);
+        foreach (var o in c.Operators) MarkOperator(o);
+    }
+
+    private void MarkFunc(IrFunction f)
+    {
+        MarkType(f.ReturnType);
+        foreach (var p in f.Params) MarkType(p.Type);
+        if (f.Body != null) WalkStmt(f.Body);
+    }
+
+    private void MarkOperator(IrOperator o)
+    {
+        MarkType(o.ReturnType);
+        foreach (var p in o.Params) MarkType(p.Type);
+        if (o.Body != null) WalkStmt(o.Body);
+    }
+
+    private void MarkType(IrType t)
+    {
+        switch (t)
+        {
+            case IrClassRef cr: Root(new UnitKey(cr.ClassName, false)); break;
+            case IrPtrType p: MarkType(p.Inner); break;
+            case IrArrayType a: MarkType(a.Elem); break;
+            case IrResultType r: MarkType(r.Inner); break;
+            case IrFuncPtrType f: MarkType(f.Ret); foreach (var p2 in f.Params) MarkType(p2); break;
+        }
+    }
+
+    protected override void WalkStmt(IrStmt s)
+    {
+        switch (s)
+        {
+            case IrDeclVar d: MarkType(d.Type); break;
+            case IrForIn fi: Ref(fi.LenCName); Ref(fi.GetCName); MarkType(fi.ElemType); break;
+        }
+        base.WalkStmt(s);
+    }
+
+    protected override void WalkExpr(IrExpr e)
+    {
+        switch (e)
+        {
+            case IrStaticCall sc: Ref(sc.CName); break;
+            case IrInstanceCall ic: Ref(ic.CName); break;
+            case IrThrowsCall tc: Ref(tc.CName); break;
+            case IrThrowsInstanceCall ti: Ref(ti.CName); break;
+            case IrNew n: Root(new UnitKey(n.ClassName, false)); break;
+            case IrNewInit ni: Root(new UnitKey(ni.ClassName, false)); Ref(ni.AddCName); break;
+            case IrCast c: MarkType(c.To); break;
+            case IrArrayLit al: MarkType(al.ArrType); break;
+            case IrSizeof so: MarkType(so.Of); break;
+            case IrDefault df: MarkType(df.Of); break;
+            // A function only taken as a fn pointer still counts as live, so our DCE pass won't drop
+            // a symbol that a callback registration hands out as a pointer.
+            case IrFuncRef fr: Ref(fr.CName); break;
+        }
+        base.WalkExpr(e);
+    }
+}
