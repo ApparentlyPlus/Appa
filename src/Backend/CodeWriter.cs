@@ -30,7 +30,7 @@ sealed class CodeWriter
         Indented(span.TrimEnd('\r'));
     }
 
-    public void Lines(params string[] lines) { foreach (var l in lines) Line(l); }
+    public void Lines(params ReadOnlySpan<string> lines) { foreach (var l in lines) Line(l); }
 
     public void Blank() => _sb.Append('\n');
 
