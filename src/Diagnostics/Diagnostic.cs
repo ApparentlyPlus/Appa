@@ -14,7 +14,6 @@ static class EscapeCodes
     public const string CYAN    = "\x1b[1;36m";
     public const string BOLD    = "\x1b[1m";
     public const string DIM     = "\x1b[2m";
-    static EscapeCodes() { Console.OutputEncoding = Encoding.UTF8; }
 }
 
 /// <summary>
@@ -32,8 +31,8 @@ readonly record struct Loc(string File, TextSpan Span);
 sealed record Diagnostic(Severity Severity, string Code, string Message, Loc Loc);
 
 /// <summary>
-/// All our diagnostic codes live here; Each code is a string that
-/// starts with "G" followed by a three digit number.
+/// All our diagnostic codes live here; Each code is a string that starts with "G" followed by a
+/// three digit number.
 /// </summary>
 static class Codes
 {
