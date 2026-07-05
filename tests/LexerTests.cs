@@ -1,0 +1,311 @@
+namespace Appa.Tests;
+
+using Appa;
+
+/// <summary>
+/// Inline string-literal coverage of the lexer: every token kind reachable from a
+/// minimal source snippet, plus the interpolation/escape edge cases.
+/// </summary>
+public class LexerTests
+{
+    [Fact]
+    public void EndsWithEof()
+    {
+        var tokens = SingleFileCompile.Tokenize("let x = 1;");
+        Assert.Equal(TK.EOF, tokens[^1].Kind);
+    }
+
+    [Theory]
+    [InlineData("// a line comment\nlet")]
+    [InlineData("/* a block\n   comment */ let")]
+    public void CommentsAreSkipped(string src)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(TK.Let, tokens[0].Kind);
+    }
+
+    [Theory]
+    [InlineData("import", nameof(TK.Import))]
+    [InlineData("kernel", nameof(TK.Kernel))]
+    [InlineData("user", nameof(TK.User))]
+    [InlineData("class", nameof(TK.Class))]
+    [InlineData("module", nameof(TK.Module))]
+    [InlineData("func", nameof(TK.Func))]
+    [InlineData("entry", nameof(TK.Entry))]
+    [InlineData("return", nameof(TK.Return))]
+    [InlineData("if", nameof(TK.If))]
+    [InlineData("else", nameof(TK.Else))]
+    [InlineData("while", nameof(TK.While))]
+    [InlineData("for", nameof(TK.For))]
+    [InlineData("in", nameof(TK.In))]
+    [InlineData("break", nameof(TK.Break))]
+    [InlineData("continue", nameof(TK.Continue))]
+    [InlineData("switch", nameof(TK.Switch))]
+    [InlineData("case", nameof(TK.Case))]
+    [InlineData("try", nameof(TK.Try))]
+    [InlineData("catch", nameof(TK.Catch))]
+    [InlineData("new", nameof(TK.New))]
+    [InlineData("let", nameof(TK.Let))]
+    [InlineData("null", nameof(TK.Null))]
+    [InlineData("unsafe", nameof(TK.Unsafe))]
+    [InlineData("throw", nameof(TK.Throw))]
+    [InlineData("sizeof", nameof(TK.Sizeof))]
+    [InlineData("default", nameof(TK.Default))]
+    [InlineData("defer", nameof(TK.Defer))]
+    [InlineData("match", nameof(TK.Match))]
+    [InlineData("union", nameof(TK.Union))]
+    [InlineData("enum", nameof(TK.Enum))]
+    [InlineData("bool", nameof(TK.TBool))]
+    [InlineData("int", nameof(TK.TInt))]
+    [InlineData("char", nameof(TK.TChar))]
+    [InlineData("float", nameof(TK.TFloat))]
+    [InlineData("double", nameof(TK.TDouble))]
+    [InlineData("short", nameof(TK.TShort))]
+    [InlineData("void", nameof(TK.TVoid))]
+    [InlineData("static", nameof(TK.Static))]
+    [InlineData("public", nameof(TK.Public))]
+    [InlineData("private", nameof(TK.Private))]
+    [InlineData("throws", nameof(TK.Throws))]
+    [InlineData("operator", nameof(TK.Operator))]
+    [InlineData("as", nameof(TK.As))]
+    [InlineData("ref", nameof(TK.Ref))]
+    [InlineData("debug", nameof(TK.Debug))]
+    [InlineData("panic", nameof(TK.Panic))]
+    public void KeywordsMapToKinds(string src, string expectedKind)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(Enum.Parse<TK>(expectedKind), tokens[0].Kind);
+    }
+
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("uint")]
+    [InlineData("uint64")]
+    [InlineData("ushort")]
+    [InlineData("byte")]
+    [InlineData("sbyte")]
+    [InlineData("usize")]
+    [InlineData("uintptr")]
+    public void WidthPrimitivesLexAsTPrim(string spelling)
+    {
+        var tokens = SingleFileCompile.Tokenize(spelling);
+        Assert.Equal(TK.TPrim, tokens[0].Kind);
+        Assert.Equal(spelling, tokens[0].Value);
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public void BoolLiterals(string spelling)
+    {
+        var tokens = SingleFileCompile.Tokenize(spelling);
+        Assert.Equal(TK.BoolLit, tokens[0].Kind);
+        Assert.Equal(spelling, tokens[0].Value);
+    }
+
+    [Fact]
+    public void PlainIdent()
+    {
+        var tokens = SingleFileCompile.Tokenize("myVariable_1");
+        Assert.Equal(TK.Ident, tokens[0].Kind);
+        Assert.Equal("myVariable_1", tokens[0].Value);
+    }
+
+    [Theory]
+    [InlineData("+=", nameof(TK.PlusEq), 2)]
+    [InlineData("-=", nameof(TK.MinusEq), 2)]
+    [InlineData("*=", nameof(TK.StarEq), 2)]
+    [InlineData("/=", nameof(TK.SlashEq), 2)]
+    [InlineData("%=", nameof(TK.PercentEq), 2)]
+    [InlineData("&=", nameof(TK.AmpEq), 2)]
+    [InlineData("|=", nameof(TK.PipeEq), 2)]
+    [InlineData("^=", nameof(TK.CaretEq), 2)]
+    [InlineData("<<=", nameof(TK.ShlEq), 3)]
+    [InlineData(">>=", nameof(TK.ShrEq), 3)]
+    [InlineData("==", nameof(TK.EqEq), 2)]
+    [InlineData("!=", nameof(TK.NotEq), 2)]
+    [InlineData("<=", nameof(TK.LtEq), 2)]
+    [InlineData(">=", nameof(TK.GtEq), 2)]
+    [InlineData("&&", nameof(TK.And), 2)]
+    [InlineData("||", nameof(TK.Or), 2)]
+    [InlineData("++", nameof(TK.Inc), 2)]
+    [InlineData("--", nameof(TK.Dec), 2)]
+    [InlineData("->", nameof(TK.Arrow), 2)]
+    [InlineData("<<", nameof(TK.Shl), 2)]
+    [InlineData(">>", nameof(TK.Shr), 2)]
+    public void MultiCharOperators(string src, string expectedKind, int length)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(Enum.Parse<TK>(expectedKind), tokens[0].Kind);
+        Assert.Equal(length, tokens[0].Span.Length);
+    }
+
+    [Theory]
+    [InlineData("(", nameof(TK.LParen))]
+    [InlineData(")", nameof(TK.RParen))]
+    [InlineData("{", nameof(TK.LBrace))]
+    [InlineData("}", nameof(TK.RBrace))]
+    [InlineData("[", nameof(TK.LBrack))]
+    [InlineData("]", nameof(TK.RBrack))]
+    [InlineData(";", nameof(TK.Semi))]
+    [InlineData(",", nameof(TK.Comma))]
+    [InlineData(":", nameof(TK.Colon))]
+    [InlineData(".", nameof(TK.Dot))]
+    [InlineData("=", nameof(TK.Eq))]
+    public void StructuralPunctuationLexesToItsOwnKind(string src, string expectedKind)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(Enum.Parse<TK>(expectedKind), tokens[0].Kind);
+    }
+
+    [Theory]
+    [InlineData("~")]
+    [InlineData("?")]
+    public void UnmatchedSingleChars(string src)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(TK.Punct, tokens[0].Kind);
+        Assert.Equal(src, tokens[0].Value);
+    }
+
+    [Theory]
+    [InlineData("42", nameof(TK.IntLit), "42")]
+    [InlineData("0xFF", nameof(TK.IntLit), "0xFF")]
+    [InlineData("42ULL", nameof(TK.IntLit), "42ULL")]
+    [InlineData("3.14", nameof(TK.FloatLit), "3.14")]
+    [InlineData("1e9", nameof(TK.FloatLit), "1e9")]
+    [InlineData("1.5e-3f", nameof(TK.FloatLit), "1.5e-3f")]
+    public void NumericLexemePreserved(string src, string expectedKind, string value)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(Enum.Parse<TK>(expectedKind), tokens[0].Kind);
+        Assert.Equal(value, tokens[0].Value);
+    }
+
+    [Fact]
+    public void StringKeepsQuotes()
+    {
+        var tokens = SingleFileCompile.Tokenize("\"hello\"");
+        Assert.Equal(TK.StrLit, tokens[0].Kind);
+        Assert.Equal("\"hello\"", tokens[0].Value);
+    }
+
+    [Theory]
+    [InlineData("\"a\\nb\"")]
+    [InlineData("\"tab\\ttab\"")]
+    [InlineData("\"quote\\\"quote\"")]
+    public void RecognizedStringEscapesAreAccepted(string src)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(TK.StrLit, tokens[0].Kind);
+    }
+
+    [Fact]
+    public void BadEscapeThrows()
+    {
+        Assert.Throws<ParseException>(() => SingleFileCompile.Tokenize("\"bad\\qescape\""));
+    }
+
+    [Fact]
+    public void UnterminatedStringThrows()
+    {
+        Assert.Throws<ParseException>(() => SingleFileCompile.Tokenize("\"never closed"));
+    }
+
+    [Fact]
+    public void CharDecodesToCodepoint()
+    {
+        var tokens = SingleFileCompile.Tokenize("'a'");
+        Assert.Equal(TK.CharLit, tokens[0].Kind);
+        Assert.Equal("97", tokens[0].Value);
+    }
+
+    [Fact]
+    public void MultiCharLiteralThrows()
+    {
+        Assert.Throws<ParseException>(() => SingleFileCompile.Tokenize("'ab'"));
+    }
+
+    [Fact]
+    public void InterpolatedStringSplitsIntoSegmentsAndExprTokens()
+    {
+        var tokens = SingleFileCompile.Tokenize("$\"count={n}\"");
+        Assert.Equal(TK.InterpStrStart, tokens[0].Kind);
+        Assert.Equal(TK.StrLit, tokens[1].Kind);
+        Assert.Equal("\"count=\"", tokens[1].Value);
+        Assert.Equal(TK.Punct, tokens[2].Kind);
+        Assert.Equal("{", tokens[2].Value);
+        Assert.Equal(TK.Ident, tokens[3].Kind);
+        Assert.Equal("n", tokens[3].Value);
+        Assert.Equal(TK.Punct, tokens[4].Kind);
+        Assert.Equal("}", tokens[4].Value);
+        Assert.Equal(TK.InterpStrEnd, tokens[5].Kind);
+    }
+
+    [Fact]
+    public void DoubledBracesInInterpolationAreLiteral()
+    {
+        var tokens = SingleFileCompile.Tokenize("$\"{{literal}}\"");
+        Assert.Equal(TK.InterpStrStart, tokens[0].Kind);
+        Assert.Equal(TK.StrLit, tokens[1].Kind);
+        Assert.Equal("\"{literal}\"", tokens[1].Value);
+        Assert.Equal(TK.InterpStrEnd, tokens[2].Kind);
+    }
+
+    [Fact]
+    public void EscapeInsideInterpolationLiteralSegmentIsKeptRaw()
+    {
+        var tokens = SingleFileCompile.Tokenize("$\"line1\\nline2\"");
+        Assert.Equal(TK.StrLit, tokens[1].Kind);
+        Assert.Equal("\"line1\\nline2\"", tokens[1].Value);
+    }
+
+    [Fact]
+    public void UnrecognizedEscapeInsideInterpolationThrows()
+    {
+        Assert.Throws<ParseException>(() => SingleFileCompile.Tokenize("$\"bad\\qescape\""));
+    }
+
+    [Theory]
+    [InlineData("@intrinsic(arc_retain)", nameof(TK.AtIntrinsic), "arc_retain")]
+    [InlineData("@preamble(kernel)", nameof(TK.AtPreamble), "kernel")]
+    [InlineData("@extern", nameof(TK.AtExtern), "@extern")]
+    [InlineData("@environment", nameof(TK.AtEnvironment), "@environment")]
+    [InlineData("@keep", nameof(TK.AtKeep), "@keep")]
+    public void AnnotationsCarryArgs(string src, string expectedKind, string value)
+    {
+        var tokens = SingleFileCompile.Tokenize(src);
+        Assert.Equal(Enum.Parse<TK>(expectedKind), tokens[0].Kind);
+        Assert.Equal(value, tokens[0].Value);
+    }
+
+    [Fact]
+    public void UnknownAnnotationThrows()
+    {
+        Assert.Throws<ParseException>(() => SingleFileCompile.Tokenize("@bogus"));
+    }
+
+    [Fact]
+    public void NativeBlockVerbatim()
+    {
+        var tokens = SingleFileCompile.Tokenize("native { int x = 1; /* { */ char c = '{'; }");
+        Assert.Equal(TK.NativeContent, tokens[0].Kind);
+        Assert.Contains("int x = 1;", tokens[0].Value);
+    }
+
+    [Fact]
+    public void NativeTypeDeclPacked()
+    {
+        var tokens = SingleFileCompile.Tokenize("native type Foo { int x; }");
+        Assert.Equal(TK.NativeTypeDecl, tokens[0].Kind);
+        Assert.StartsWith("Foo\x1F", tokens[0].Value);
+    }
+
+    [Fact]
+    public void FieldsBlockVerbatim()
+    {
+        var tokens = SingleFileCompile.Tokenize("fields { int x; }");
+        Assert.Equal(TK.Fields, tokens[0].Kind);
+        Assert.Contains("int x;", tokens[0].Value);
+    }
+}
