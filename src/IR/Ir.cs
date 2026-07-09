@@ -346,13 +346,13 @@ internal record IrUnionConstruct(IrUnionType T, int VariantIndex, List<IrExpr> A
 /// </summary>
 internal record IrUnionField(IrExpr Union, int VariantIndex, string Field, IrType FieldType) : IrExpr(FieldType);
 
-internal record IrBinOp(string Op, IrExpr Left, IrExpr Right, IrType T) : IrExpr(T);
+internal record IrBinOp(BinOp Op, IrExpr Left, IrExpr Right, IrType T) : IrExpr(T);
 
 internal record IrTernary(IrExpr Cond, IrExpr Then, IrExpr Else, IrType T) : IrExpr(T);
 
-internal record IrUnaryOp(string Op, IrExpr Operand, IrType T) : IrExpr(T);
+internal record IrUnaryOp(UnOp Op, IrExpr Operand, IrType T) : IrExpr(T);
 
-internal record IrPostfix(string Op, IrExpr Operand) : IrExpr(Operand.Type);
+internal record IrPostfix(PostfixOp Op, IrExpr Operand) : IrExpr(Operand.Type);
 
 internal record IrCast(IrType To, IrExpr Value) : IrExpr(To);
 
@@ -389,7 +389,7 @@ internal record IrRaw(string Code) : IrStmt;
 
 internal record IrDeclVar(string Name, IrType Type, IrExpr? Init) : IrStmt;
 
-internal record IrAssign(IrExpr Target, string Op, IrExpr Value) : IrStmt;
+internal record IrAssign(IrExpr Target, AssignOp Op, IrExpr Value) : IrStmt;
 
 internal record IrExprStmt(IrExpr Expr) : IrStmt;
 

@@ -58,7 +58,7 @@ internal record ContextDecl(string Kind, TopLevel[] Items, TextSpan Span) : TopL
 /// template monomorphized per call site with type arguments inferred from the argument types.
 /// IsEntry marks it as a thread entry point; Throws means it may propagate a Result error.
 /// </summary>
-internal record FuncDecl(string[] Modifiers, Annotation[] Annotations, string? ReturnType,
+internal record FuncDecl(Modifiers Modifiers, Annotation[] Annotations, string? ReturnType,
                 string Name, string[] GenericParams, Param[] Params,
                 bool IsEntry, bool Throws, MethodBody Body, TextSpan Span) : TopLevel(Span);
 
@@ -136,13 +136,13 @@ internal abstract record ClassMember(TextSpan Span);
 
 internal record FieldsBlock(NativeBody Body, TextSpan Span) : ClassMember(Span);
 
-internal record FieldDecl(string[] Modifiers, string? Type, string Name, TextSpan Span, Expr? Init = null) : ClassMember(Span);
+internal record FieldDecl(Modifiers Modifiers, string? Type, string Name, TextSpan Span, Expr? Init = null) : ClassMember(Span);
 
 /// <summary>
 /// A method declaration inside a class or module. IsEntry marks it as a thread entry point; Throws
 /// means it participates in the Result error-propagation protocol.
 /// </summary>
-internal record MethodDecl(string[] Modifiers, Annotation[] Annotations, string? ReturnType,
+internal record MethodDecl(Modifiers Modifiers, Annotation[] Annotations, string? ReturnType,
                   string Name, Param[] Params, bool IsEntry, bool Throws,
                   MethodBody Body, TextSpan Span) : ClassMember(Span);
 
@@ -174,7 +174,7 @@ internal record ThreadDecl(string Name, string? Mode, EntryFuncDecl Entry, TextS
 /// The entry function of a thread. It consists of parameters and a single block body. Not a
 /// FuncDecl because it can't be called from Gata code, only dispatched by the runtime.
 /// </summary>
-internal record EntryFuncDecl(string[] Modifiers, string? ReturnType, Param[] Params, Block Body, TextSpan Span);
+internal record EntryFuncDecl(Modifiers Modifiers, string? ReturnType, Param[] Params, Block Body, TextSpan Span);
 
 #endregion
 
@@ -185,6 +185,109 @@ internal record EntryFuncDecl(string[] Modifiers, string? ReturnType, Param[] Pa
 /// call site must supply an lvalue prefixed with ref.
 /// </summary>
 internal record Param(string Type, string Name, TextSpan Span, bool IsRef = false);
+
+#endregion
+
+#region Modifiers
+
+[Flags]
+internal enum Modifiers { None = 0, Static = 1, Public = 2, Private = 4 }
+
+#endregion
+
+#region Operators
+
+internal enum BinOp { Or, And, BitOr, BitXor, BitAnd, Eq, Ne, Lt, Gt, Le, Ge, Shl, Shr, Add, Sub, Mul, Div, Mod }
+
+internal enum UnOp { Not, BitNot, Neg }
+
+internal enum PostfixOp { Inc, Dec }
+
+/// <summary>
+/// The kind of an assignment operator. Assign is plain '='; the rest are compound forms that
+/// combine a BinOp with the store, eg. AddAssign for '+='.
+/// </summary>
+internal enum AssignOp { Assign, AddAssign, SubAssign, MulAssign, DivAssign, ModAssign, AndAssign, OrAssign, XorAssign, ShlAssign, ShrAssign }
+
+/// <summary>
+/// Conversions between operator enums and their canonical Gata/C token spelling, plus the
+/// compound-assignment-to-binary-operator mapping used when desugaring '+=' and friends.
+/// </summary>
+internal static class Ops
+{
+    public static string Sym(this BinOp op) => op switch
+    {
+        BinOp.Or => "||",
+        BinOp.And => "&&",
+        BinOp.BitOr => "|",
+        BinOp.BitXor => "^",
+        BinOp.BitAnd => "&",
+        BinOp.Eq => "==",
+        BinOp.Ne => "!=",
+        BinOp.Lt => "<",
+        BinOp.Gt => ">",
+        BinOp.Le => "<=",
+        BinOp.Ge => ">=",
+        BinOp.Shl => "<<",
+        BinOp.Shr => ">>",
+        BinOp.Add => "+",
+        BinOp.Sub => "-",
+        BinOp.Mul => "*",
+        BinOp.Div => "/",
+        BinOp.Mod => "%",
+        _ => throw new ArgumentOutOfRangeException(nameof(op))
+    };
+
+    public static string Sym(this UnOp op) => op switch
+    {
+        UnOp.Not => "!",
+        UnOp.BitNot => "~",
+        UnOp.Neg => "-",
+        _ => throw new ArgumentOutOfRangeException(nameof(op))
+    };
+
+    public static string Sym(this PostfixOp op) => op switch
+    {
+        PostfixOp.Inc => "++",
+        PostfixOp.Dec => "--",
+        _ => throw new ArgumentOutOfRangeException(nameof(op))
+    };
+
+    public static string Sym(this AssignOp op) => op switch
+    {
+        AssignOp.Assign => "=",
+        AssignOp.AddAssign => "+=",
+        AssignOp.SubAssign => "-=",
+        AssignOp.MulAssign => "*=",
+        AssignOp.DivAssign => "/=",
+        AssignOp.ModAssign => "%=",
+        AssignOp.AndAssign => "&=",
+        AssignOp.OrAssign => "|=",
+        AssignOp.XorAssign => "^=",
+        AssignOp.ShlAssign => "<<=",
+        AssignOp.ShrAssign => ">>=",
+        _ => throw new ArgumentOutOfRangeException(nameof(op))
+    };
+
+    public static BinOp? BaseOp(this AssignOp op) => op switch
+    {
+        AssignOp.Assign => null,
+        AssignOp.AddAssign => BinOp.Add,
+        AssignOp.SubAssign => BinOp.Sub,
+        AssignOp.MulAssign => BinOp.Mul,
+        AssignOp.DivAssign => BinOp.Div,
+        AssignOp.ModAssign => BinOp.Mod,
+        AssignOp.AndAssign => BinOp.BitAnd,
+        AssignOp.OrAssign => BinOp.BitOr,
+        AssignOp.XorAssign => BinOp.BitXor,
+        AssignOp.ShlAssign => BinOp.Shl,
+        AssignOp.ShrAssign => BinOp.Shr,
+        _ => throw new ArgumentOutOfRangeException(nameof(op))
+    };
+
+    public static bool IsBitwise(this AssignOp op) =>
+        op is AssignOp.AndAssign or AssignOp.OrAssign or AssignOp.XorAssign or AssignOp.ShlAssign or AssignOp.ShrAssign;
+}
 
 #endregion
 
@@ -237,13 +340,13 @@ internal record MemberAccessExpr(Expr Object, string Member, TextSpan Span) : Ex
 
 internal record IndexExpr(Expr Object, Expr Index, TextSpan Span) : Expr(Span);
 
-internal record BinExpr(string Op, Expr Left, Expr Right, TextSpan Span) : Expr(Span);
+internal record BinExpr(BinOp Op, Expr Left, Expr Right, TextSpan Span) : Expr(Span);
 
 internal record TernaryExpr(Expr Cond, Expr Then, Expr Else, TextSpan Span) : Expr(Span);
 
-internal record UnaryExpr(string Op, Expr Operand, TextSpan Span) : Expr(Span);
+internal record UnaryExpr(UnOp Op, Expr Operand, TextSpan Span) : Expr(Span);
 
-internal record PostfixExpr(string Op, Expr Operand, TextSpan Span) : Expr(Span);
+internal record PostfixExpr(PostfixOp Op, Expr Operand, TextSpan Span) : Expr(Span);
 
 /// <summary>
 /// Object construction. Args holds constructor arguments for class instantiation; CollectionInit
@@ -286,10 +389,10 @@ internal record NativeStmt(NativeBody Body, TextSpan Span) : Stmt(Span);
 internal record LetStmt(string? Type, string Name, Expr? Init, TextSpan Span) : Stmt(Span);
 
 /// <summary>
-/// An assignment statement. Op is the assignment operator ("=", "+=", "-=", etc.). Target must be
-/// an lvalue expression.
+/// An assignment statement. Op is the assignment operator kind (plain '=' or a compound form).
+/// Target must be an lvalue expression.
 /// </summary>
-internal record AssignStmt(Expr Target, string Op, Expr Value, TextSpan Span) : Stmt(Span);
+internal record AssignStmt(Expr Target, AssignOp Op, Expr Value, TextSpan Span) : Stmt(Span);
 
 internal record ExprStmt(Expr E, TextSpan Span) : Stmt(Span);
 

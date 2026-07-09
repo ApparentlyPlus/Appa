@@ -4,39 +4,41 @@ namespace Appa;
 /// Recursive-descent parser that converts a flat token stream into an untyped AST. One instance
 /// per file. Call ParseProgram() once and discard.
 /// </summary>
-sealed class Parser(IReadOnlyList<Token> tokens)
+internal sealed class Parser(IReadOnlyList<Token> tokens)
 {
     // Materialize to an array upfront so every indexed access is O(1) with no virtual dispatch.
     private readonly Token[] _tokens = tokens as Token[] ?? Enumerable.ToArray(tokens);
 
     // current position in the token array
-    int _pp;
+    private int _pp;
 
     // end offset of the last token we consumed (used by To())  
-    int _pe;
+    private int _pe;
 
     // Recursion depth guard, otherwise deeply nested (((((...))))) just blows our stack instead of failing cleanly.
-    int _depth;
-    const int MaxDepth = 200;
+    private int _depth;
+    private const int MaxDepth = 200;
 
-    void EnterDepth() { if (++_depth > MaxDepth) Fail("nested too deeply"); }
+    private void EnterDepth() { if (++_depth > MaxDepth) Fail("nested too deeply"); }
 
-    void ExitDepth() => _depth--;
+    private void ExitDepth()
+    {
+        _depth--;
+    }
 
     // Generic instantiation sites collected during parsing, consumed by the Monomorphizer.
-    readonly List<GenericUse> _gu = [];
+    private readonly List<GenericUse> _gu = [];
 
     #region Core stream helpers
 
-    /// <summary>
-    /// The token at the current position. Safe without a bounds check because Advance() clamps _pp to
-    /// [0, Length-1].
-    /// </summary>
-    Token Cur => _tokens[_pp];
+    private Token Cur => _tokens[_pp];
 
-    Token Peek(int n = 1) => (_pp + n) < _tokens.Length ? _tokens[_pp + n] : _tokens[^1];
+    private Token Peek(int n = 1)
+    {
+        return (_pp + n) < _tokens.Length ? _tokens[_pp + n] : _tokens[^1];
+    }
 
-    Token Advance()
+    private Token Advance()
     {
         var t = Cur;
         _pe = t.Span.End;
@@ -44,25 +46,33 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return t;
     }
 
-    TextSpan To(int start) => new(start, Math.Max(0, _pe - start));
+    private TextSpan To(int start)
+    {
+        return new(start, Math.Max(0, _pe - start));
+    }
 
-    Token Expect(TK k)
+    private Token Expect(TK k)
     {
         if (Cur.Kind != k) Fail($"expected {k}, found '{Cur.Value}'");
         return Advance();
     }
 
-    bool At(TK k) => Cur.Kind == k;
+    private bool At(TK k)
+    {
+        return Cur.Kind == k;
+    }
 
-    bool Try(TK k) { if (At(k)) { Advance(); return true; } return false; }
+    private bool Try(TK k) { if (At(k)) { Advance(); return true; } return false; }
 
-    /// <summary>
-    /// True when current token is TK.Punct with the given value. Only for operator tokens kept as
-    /// TK.Punct: + - * / % and | ^ less-than greater-than ! ~
-    /// </summary>
-    bool AtP(string v) => Cur.Kind == TK.Punct && Cur.Value == v;
+    private bool AtP(string v)
+    {
+        return Cur.Kind == TK.Punct && Cur.Value == v;
+    }
 
-    void Fail(string m) => throw new ParseException(Cur.Span, m);
+    private void Fail(string m)
+    {
+        throw new ParseException(Cur.Span, m);
+    }
 
     #endregion
 
@@ -72,7 +82,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses zero or more leading annotations. Uses null-lazy allocation so the common path (no
     /// annotations) returns a static empty array without any heap allocation.
     /// </summary>
-    Annotation[] ParseAnnotations()
+    private Annotation[] ParseAnnotations()
     {
         List<Annotation>? anns = null;
         while (true)
@@ -90,7 +100,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// @intrinsic and @preamble only bind to native blocks, native types, and functions. @keep is the
     /// one annotation a class or module can carry; everything else rejects all of them.
     /// </summary>
-    void RejectAnns(Annotation[] anns, string what, bool allowKeep = false)
+    private void RejectAnns(Annotation[] anns, string what, bool allowKeep = false)
     {
         if (anns.Length == 0) return;
         if (allowKeep)
@@ -126,7 +136,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// ParseOptionalReturnType, and an optional generic parameter list between the name and the
     /// opening paren.
     /// </summary>
-    FuncDecl ParseFreeFuncDecl(Annotation[] anns, int s)
+    private FuncDecl ParseFreeFuncDecl(Annotation[] anns, int s)
     {
         var mods = ParseMods();
         bool isEntry = Try(TK.Entry);
@@ -144,7 +154,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses an optional generic parameter list like [T, U]. Returns an empty array if there is no
     /// leading bracket. Used by both class declarations and free function declarations.
     /// </summary>
-    string[] ParseGenericParamList()
+    private string[] ParseGenericParamList()
     {
         if (!At(TK.LBrack)) return [];
         Advance();
@@ -154,7 +164,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return [.. gp];
     }
 
-    TopLevel ParseTopLevel()
+    private TopLevel ParseTopLevel()
     {
         if (At(TK.Import)) return ParseImport();
         if (At(TK.AtEnvironment)) { int es = Cur.Span.Start; Advance(); return new EnvironmentDecl(To(es)); }
@@ -177,7 +187,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return ParseFreeFuncDecl(anns, s);
     }
 
-    ImportDecl ParseImport()
+    private ImportDecl ParseImport()
     {
         int s = Cur.Span.Start;
         Expect(TK.Import);
@@ -192,20 +202,20 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new ImportDecl(name, false, To(s));
     }
 
-    static NativeBody ParseNativeBody(string raw)
+    private static NativeBody ParseNativeBody(string raw)
     {
         var (kc, uc) = NativeC.Split(raw);
         return new NativeBody(kc, uc);
     }
 
-    NativeTypeDecl ParseNativeType(Annotation[] anns, int s)
+    private NativeTypeDecl ParseNativeType(Annotation[] anns, int s)
     {
         string raw = Advance().Value;
         int sep = raw.IndexOf('\x1F');
         return new NativeTypeDecl(raw[..sep], raw[(sep + 1)..], To(s), anns);
     }
 
-    ExternFuncDecl ParseExternDecl(Annotation[] anns, int s)
+    private ExternFuncDecl ParseExternDecl(Annotation[] anns, int s)
     {
         Advance(); // @extern
         Expect(TK.Func);
@@ -217,7 +227,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new ExternFuncDecl(ret, name, parms, To(s), anns);
     }
 
-    ContextDecl ParseContextDecl(string kind)
+    private ContextDecl ParseContextDecl(string kind)
     {
         int s = Cur.Span.Start; Advance(); Expect(TK.LBrace);
         List<TopLevel> items = [];
@@ -230,7 +240,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Dispatches to the correct parser for a single item inside a kernel or user block. Context
     /// blocks can't be nested, so kernel and user keywords are hard errors here.
     /// </summary>
-    TopLevel ParseContextItem()
+    private TopLevel ParseContextItem()
     {
         if (At(TK.Kernel) || At(TK.User)) Fail("contexts cannot be nested");
         int s = Cur.Span.Start;
@@ -255,7 +265,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a class declaration. The name is mangled with the generic parameter list so the
     /// Monomorphizer can match self-references. "class List[T]" becomes "List_T" in the AST.
     /// </summary>
-    ClassDecl ParseClassDecl(Annotation[] anns, int s)
+    private ClassDecl ParseClassDecl(Annotation[] anns, int s)
     {
         Expect(TK.Class);
         int ns = Cur.Span.Start;
@@ -284,7 +294,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Reads a single bare identifier as a generic parameter name. Type arguments at use sites may
     /// nest (List[Map[K,V]]); class parameter declarations may not (class Foo[Bar[Baz]] is rejected).
     /// </summary>
-    string ExpectBareGenericParam()
+    private string ExpectBareGenericParam()
     {
         if (!At(TK.Ident)) Fail($"generic parameter must be a plain name, found '{Cur.Value}'");
         var tok = Advance().Value;
@@ -292,7 +302,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return tok;
     }
 
-    ClassDecl ParseModuleDecl(Annotation[] anns, int s)
+    private ClassDecl ParseModuleDecl(Annotation[] anns, int s)
     {
         Expect(TK.Module);
         var name = ParseSimpleTypeName();
@@ -311,7 +321,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses an enum declaration. Members may carry explicit integer values; if absent the C compiler
     /// applies the usual increment rule. A trailing comma after the last member is a hard error.
     /// </summary>
-    EnumDecl ParseEnumDecl(Annotation[] anns, int s)
+    private EnumDecl ParseEnumDecl(Annotation[] anns, int s)
     {
         Expect(TK.Enum);
         var name = Expect(TK.Ident).Value;
@@ -338,7 +348,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// list. A variant with no parens carries no payload. A trailing comma after the last variant is a
     /// hard error.
     /// </summary>
-    UnionDecl ParseUnionDecl(Annotation[] anns, int s)
+    private UnionDecl ParseUnionDecl(Annotation[] anns, int s)
     {
         Expect(TK.Union);
         var name = Expect(TK.Ident).Value;
@@ -391,7 +401,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a type name, collecting any generic arguments into the out parameter. Generic uses are
     /// registered in _gu for the Monomorphizer to consume.
     /// </summary>
-    string ParseTypeNameStr(out string[] generics)
+    private string ParseTypeNameStr(out string[] generics)
     {
         EnterDepth();
         var name = ParseTypeNameStrInner(out generics);
@@ -399,7 +409,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return name;
     }
 
-    string ParseTypeNameStrInner(out string[] generics)
+    private string ParseTypeNameStrInner(out string[] generics)
     {
         generics = [];
         int s = Cur.Span.Start;
@@ -419,9 +429,12 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return name;
     }
 
-    string ParseTypeArg() => ParseTypeNameStr(out _);
+    private string ParseTypeArg()
+    {
+        return ParseTypeNameStr(out _);
+    }
 
-    string ParseSimpleTypeName()
+    private string ParseSimpleTypeName()
     {
         if (At(TK.Ident) || At(TK.Process) || At(TK.Thread)) return Advance().Value;
         if (IsPrim(Cur.Kind)) return PrimName(Advance());
@@ -429,7 +442,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return "";
     }
 
-    string ParseTypeSpec()
+    private string ParseTypeSpec()
     {
         EnterDepth();
         var spec = ParseTypeSpecInner();
@@ -437,7 +450,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return spec;
     }
 
-    string ParseTypeSpecInner()
+    private string ParseTypeSpecInner()
     {
         // [N]elem, brackets go before the element type so we peek them first.
         if (At(TK.LBrack) && Peek().Kind == TK.IntLit && Peek(2).Kind == TK.RBrack)
@@ -457,7 +470,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a function pointer type specifier. Encoded as the string "func(T1,T2)->R" so
     /// TypeResolver can re-parse it later without needing a dedicated AST node.
     /// </summary>
-    string ParseFuncTypeSpec()
+    private string ParseFuncTypeSpec()
     {
         Expect(TK.Func);
         Expect(TK.LParen);
@@ -475,30 +488,36 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return spec;
     }
 
-    static bool IsPrim(TK k) => k is TK.TBool or TK.TInt or TK.TChar or TK.TFloat
+    private static bool IsPrim(TK k)
+    {
+        return k is TK.TBool or TK.TInt or TK.TChar or TK.TFloat
         or TK.TDouble or TK.TShort or TK.TVoid or TK.TPrim;
+    }
 
     /// <summary>
     /// Maps a primitive token to its canonical type name string. TPrim tokens carry their own value
     /// (eg. "uint64"), so those fall through to the default.
     /// </summary>
-    static string PrimName(Token t) => t.Kind switch
+    private static string PrimName(Token t)
     {
-        TK.TBool => "bool",
-        TK.TInt => "int",
-        TK.TChar => "char",
-        TK.TFloat => "float",
-        TK.TDouble => "double",
-        TK.TShort => "short",
-        TK.TVoid => "void",
-        _ => t.Value
-    };
+        return t.Kind switch
+        {
+            TK.TBool => "bool",
+            TK.TInt => "int",
+            TK.TChar => "char",
+            TK.TFloat => "float",
+            TK.TDouble => "double",
+            TK.TShort => "short",
+            TK.TVoid => "void",
+            _ => t.Value
+        };
+    }
 
     #endregion
 
     #region Class members
 
-    ClassMember ParseClassMember()
+    private ClassMember ParseClassMember()
     {
         int s = Cur.Span.Start;
         if (At(TK.Class) || At(TK.Module)) Fail("classes and modules cannot be nested");
@@ -538,10 +557,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         if (isEntry) Fail("'entry' has no meaning on a field");
         if (isThrow) Fail("'throws' has no meaning on a field");
         if (anns.Length > 0) Fail("annotations have no effect on a field");
-        bool hasStatic = false;
-        for (int i = 0; i < mods.Length; i++)
-            if (mods[i] == "static") { hasStatic = true; break; }
-        if (hasStatic) Fail("'static' has no meaning on a field");
+        if (mods.HasFlag(Modifiers.Static)) Fail("'static' has no meaning on a field");
 
         string? ftype = (At(TK.Ident) || At(TK.Process) || At(TK.Thread)
             || IsPrim(Cur.Kind) || At(TK.LBrack) || At(TK.Func)) ? ParseTypeSpec() : null;
@@ -551,7 +567,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new FieldDecl(mods, ftype, fname, To(s), init);
     }
 
-    string ParseOperatorSymbol()
+    private string ParseOperatorSymbol()
     {
         if (AtP("+") || AtP("-") || AtP("*") || AtP("/") || AtP("<") || AtP(">")) return Advance().Value;
         if (At(TK.EqEq) || At(TK.NotEq) || At(TK.LtEq) || At(TK.GtEq)) return Advance().Value;
@@ -567,7 +583,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// return type is a method; 'func(' starts a func-pointer type (a field). Speculatively parses the
     /// type spec and checks what follows; restores position either way.
     /// </summary>
-    bool LooksLikeMethod()
+    private bool LooksLikeMethod()
     {
         if (At(TK.Func) && Peek().Kind == TK.Ident) return true;
         int n = SkipTypeSpec(0);
@@ -578,29 +594,28 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses an optional return type before 'func'. Returns null when 'func' is immediately followed
     /// by an identifier (no return type). Otherwise parses and returns the type spec.
     /// </summary>
-    string? ParseOptionalReturnType() => At(TK.Func) && Peek().Kind == TK.Ident ? null : ParseTypeSpec();
+    private string? ParseOptionalReturnType()
+    {
+        return At(TK.Func) && Peek().Kind == TK.Ident ? null : ParseTypeSpec();
+    }
 
-    MethodBody ParseMethodBody()
+    private MethodBody ParseMethodBody()
     {
         if (At(TK.NativeContent)) return new NativeMethodBody(ParseNativeBody(Advance().Value));
         return new BlockBody(ParseBlock());
     }
 
-    /// <summary>
-    /// Parses zero or more access/storage modifiers. Uses null-lazy allocation so the common path (no
-    /// modifiers) returns a static empty array without any heap allocation.
-    /// </summary>
-    string[] ParseMods()
+    private Modifiers ParseMods()
     {
-        List<string>? mods = null;
+        var mods = Modifiers.None;
         while (true)
         {
-            if (At(TK.Static)) { mods ??= []; mods.Add("static"); Advance(); }
-            else if (At(TK.Public)) { mods ??= []; mods.Add("public"); Advance(); }
-            else if (At(TK.Private)) { mods ??= []; mods.Add("private"); Advance(); }
+            if (At(TK.Static)) { mods |= Modifiers.Static; Advance(); }
+            else if (At(TK.Public)) { mods |= Modifiers.Public; Advance(); }
+            else if (At(TK.Private)) { mods |= Modifiers.Private; Advance(); }
             else break;
         }
-        return mods?.ToArray() ?? [];
+        return mods;
     }
 
     #endregion
@@ -611,7 +626,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a process declaration. Accepts an optional leading foreground/background keyword and an
     /// optional trailing colon-prefixed mode, but rejects both at once.
     /// </summary>
-    ProcessDecl ParseProcessDeclTop()
+    private ProcessDecl ParseProcessDeclTop()
     {
         int s = Cur.Span.Start;
         string mode = "foreground";
@@ -631,7 +646,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         List<ThreadDecl> threads = [];
         while (!At(TK.RBrace) && !At(TK.EOF)) threads.Add(ParseThreadDecl());
         Expect(TK.RBrace);
-        return new ProcessDecl(name, mode, threads.ToArray(), To(s));
+        return new ProcessDecl(name, mode, [.. threads], To(s));
     }
 
     /// <summary>
@@ -639,7 +654,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// 'thread' is syntactically accepted and captured in Mode; the type resolver rejects it as G043,
     /// since threads don't have their own deployment mode, only the process does.
     /// </summary>
-    ThreadDecl ParseThreadDecl()
+    private ThreadDecl ParseThreadDecl()
     {
         int s = Cur.Span.Start;
         string? mode = null;
@@ -660,7 +675,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// and helper functions defined inside the body are hard errors. A thread entry is invoked through
     /// a fixed void(*)(void*) ABI so return types and access modifiers are rejected.
     /// </summary>
-    EntryFuncDecl ParseThreadEntry()
+    private EntryFuncDecl ParseThreadEntry()
     {
         int s = Cur.Span.Start;
         if (At(TK.Thread)) Fail("threads cannot be nested");
@@ -671,7 +686,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         if (At(TK.Ident)) Advance(); // entry name is documentation only; the thread is what names it
         Expect(TK.LParen); var parms = ParseParamList(); Expect(TK.RParen);
         if (ret != null) Fail("a thread entry has no return value; remove the return type");
-        if (mods.Length > 0) Fail($"'{mods[0]}' has no meaning on a thread entry");
+        if (mods != Modifiers.None) Fail("access/storage modifiers have no meaning on a thread entry");
         return new EntryFuncDecl(mods, ret, parms, ParseBlock(), To(s));
     }
 
@@ -683,7 +698,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a comma-separated parameter list between the surrounding parens (already consumed).
     /// Returns a static empty array for an empty parameter list to avoid an allocation.
     /// </summary>
-    Param[] ParseParamList()
+    private Param[] ParseParamList()
     {
         if (At(TK.RParen)) return [];
         List<Param> ps = [ParseParam()];
@@ -691,7 +706,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return [.. ps];
     }
 
-    Param ParseParam()
+    private Param ParseParam()
     {
         int s = Cur.Span.Start;
         bool isRef = Try(TK.Ref);
@@ -714,7 +729,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new Block([.. stmts], To(s));
     }
 
-    Stmt ParseStmt()
+    private Stmt ParseStmt()
     {
         EnterDepth();
         var stmt = ParseStmtInner();
@@ -722,7 +737,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return stmt;
     }
 
-    Stmt ParseStmtInner()
+    private Stmt ParseStmtInner()
     {
         int s = Cur.Span.Start;
         if (At(TK.NativeContent)) return new NativeStmt(ParseNativeBody(Advance().Value), To(s));
@@ -773,7 +788,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a let declaration. The type is optional; if the next two tokens are both valid type-name
     /// starts, the first is taken as the declared type.
     /// </summary>
-    LetStmt ParseLetStmt(int s)
+    private LetStmt ParseLetStmt(int s)
     {
         Expect(TK.Let);
         string? type = null;
@@ -791,7 +806,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// The index just past a balanced "[...]" run starting at token offset n, or -1 if it never closes
     /// before EOF. Used by SkipTypeSpec to jump over generic argument lists.
     /// </summary>
-    int SkipBrackets(int n)
+    private int SkipBrackets(int n)
     {
         int depth = 0;
         do
@@ -809,7 +824,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Lookahead mirror of ParseFuncTypeSpec. Returns the index just past the function pointer type
     /// starting at offset n, or -1 if the token stream doesn't match.
     /// </summary>
-    int SkipFuncTypeSpec(int n)
+    private int SkipFuncTypeSpec(int n)
     {
         if (Peek(n).Kind != TK.Func) return -1;
         n++;
@@ -837,7 +852,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Lookahead mirror of ParseTypeSpec. Returns the index just past the type starting at offset n
     /// (Peek(0) = Cur), or -1 if offset n isn't the start of a valid type.
     /// </summary>
-    int SkipTypeSpec(int n)
+    private int SkipTypeSpec(int n)
     {
         while (Peek(n).Kind == TK.LBrack && Peek(n + 1).Kind == TK.IntLit && Peek(n + 2).Kind == TK.RBrack)
             n += 3;
@@ -865,14 +880,14 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// is always a missing 'let' and never valid expression syntax. Pure lookahead; never consumes
     /// tokens.
     /// </summary>
-    bool LooksLikeMissingLet()
+    private bool LooksLikeMissingLet()
     {
         if (!At(TK.Ident) && !At(TK.Process) && !At(TK.Thread) && !At(TK.LBrack)) return false;
         int n = SkipTypeSpec(0);
         return n >= 0 && Peek(n).Kind == TK.Ident;
     }
 
-    bool LooksLikeTypeAndIdent()
+    private bool LooksLikeTypeAndIdent()
     {
         if (IsPrim(Cur.Kind)) return true;
         if (At(TK.Func)) return true;
@@ -887,7 +902,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a let declaration without consuming its trailing semicolon. Used in for-loop init
     /// clauses where the semicolon belongs to the for syntax, not the let.
     /// </summary>
-    LetStmt ParseLetNoSemi()
+    private LetStmt ParseLetNoSemi()
     {
         int s = Cur.Span.Start;
         Expect(TK.Let);
@@ -901,7 +916,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses an if/else statement. The then and else branches are full statements, so a bare block, a
     /// single statement, or a nested if are all valid without extra rules.
     /// </summary>
-    IfStmt ParseIfStmt(int s)
+    private IfStmt ParseIfStmt(int s)
     {
         Expect(TK.If); Expect(TK.LParen); var cond = ParseExpr(); Expect(TK.RParen);
         var then = ParseStmt();
@@ -909,7 +924,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new IfStmt(cond, then, els, To(s));
     }
 
-    WhileStmt ParseWhileStmt(int s)
+    private WhileStmt ParseWhileStmt(int s)
     {
         Expect(TK.While); Expect(TK.LParen); var cond = ParseExpr(); Expect(TK.RParen);
         return new WhileStmt(cond, ParseStmt(), To(s));
@@ -919,7 +934,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a for loop. Disambiguates between 'for x in col { }' (ForInStmt, no parens) and the
     /// C-style 'for (init; cond; step) { }' (ForStmt) by peeking for the 'in' keyword.
     /// </summary>
-    Stmt ParseForStmt(int s)
+    private Stmt ParseForStmt(int s)
     {
         Expect(TK.For);
 
@@ -946,7 +961,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
                     || At(TK.SlashEq) || At(TK.PercentEq) || At(TK.AmpEq)
                     || At(TK.PipeEq) || At(TK.CaretEq) || At(TK.ShlEq) || At(TK.ShrEq))
                 {
-                    string op = Cur.Value; Advance();
+                    var op = AssignOpOf(Cur.Kind); Advance();
                     init = new AssignStmt(lhs, op, ParseExpr(), To(es));
                 }
                 else
@@ -961,7 +976,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new ForStmt(init, cond, step, ParseBlock(), To(s));
     }
 
-    TryCatchStmt ParseTryCatchStmt(int s)
+    private TryCatchStmt ParseTryCatchStmt(int s)
     {
         Expect(TK.Try);
         Block tryBlock = ParseBlock();
@@ -969,7 +984,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new TryCatchStmt(tryBlock, ParseBlock(), To(s));
     }
 
-    UnsafeBlock ParseUnsafeBlock(int s)
+    private UnsafeBlock ParseUnsafeBlock(int s)
     {
         Expect(TK.Unsafe);
         var block = ParseBlock();
@@ -980,7 +995,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a defer statement. The deferred action is a single statement that runs on every exit
     /// from the enclosing block, in LIFO order with other defers.
     /// </summary>
-    DeferStmt ParseDeferStmt(int s)
+    private DeferStmt ParseDeferStmt(int s)
     {
         Expect(TK.Defer);
         return new DeferStmt(ParseStmt(), To(s));
@@ -990,14 +1005,14 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses an expression statement or assignment. After parsing the left-hand expression, any
     /// assignment operator promotes the result to an AssignStmt; otherwise it's an ExprStmt.
     /// </summary>
-    Stmt ParseExprOrAssign(int s)
+    private Stmt ParseExprOrAssign(int s)
     {
         var expr = ParseExpr();
         if (At(TK.Eq) || At(TK.PlusEq) || At(TK.MinusEq) || At(TK.StarEq)
             || At(TK.SlashEq) || At(TK.PercentEq) || At(TK.AmpEq)
             || At(TK.PipeEq) || At(TK.CaretEq) || At(TK.ShlEq) || At(TK.ShrEq))
         {
-            string op = Cur.Value; Advance();
+            var op = AssignOpOf(Cur.Kind); Advance();
             var val = ParseExpr();
             Expect(TK.Semi);
             return new AssignStmt(expr, op, val, To(s));
@@ -1006,17 +1021,36 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new ExprStmt(expr, To(s));
     }
 
+    private static AssignOp AssignOpOf(TK k) => k switch
+    {
+        TK.Eq => AssignOp.Assign,
+        TK.PlusEq => AssignOp.AddAssign,
+        TK.MinusEq => AssignOp.SubAssign,
+        TK.StarEq => AssignOp.MulAssign,
+        TK.SlashEq => AssignOp.DivAssign,
+        TK.PercentEq => AssignOp.ModAssign,
+        TK.AmpEq => AssignOp.AndAssign,
+        TK.PipeEq => AssignOp.OrAssign,
+        TK.CaretEq => AssignOp.XorAssign,
+        TK.ShlEq => AssignOp.ShlAssign,
+        TK.ShrEq => AssignOp.ShrAssign,
+        _ => throw new ArgumentOutOfRangeException(nameof(k))
+    };
+
     #endregion
 
     #region Expressions
 
-    public Expr ParseExpr() => ParseTernary();
+    public Expr ParseExpr()
+    {
+        return ParseTernary();
+    }
 
     /// <summary>
     /// Parses a ternary conditional. Right-associative so nested ternaries chain without parens. '?'
     /// falls through to TK.Punct since it has no dedicated token kind.
     /// </summary>
-    Expr ParseTernary()
+    private Expr ParseTernary()
     {
         EnterDepth();
         var result = ParseTernaryInner();
@@ -1024,7 +1058,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return result;
     }
 
-    Expr ParseTernaryInner()
+    private Expr ParseTernaryInner()
     {
         int s = Cur.Span.Start;
         var left = ParseOr();
@@ -1035,101 +1069,106 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return new TernaryExpr(left, then, ParseTernary(), To(s));
     }
 
-    Expr ParseOr()
+    private Expr ParseOr()
     {
         int s = Cur.Span.Start;
         var left = ParseAnd();
-        while (At(TK.Or)) { Advance(); left = new BinExpr("||", left, ParseAnd(), To(s)); }
+        while (At(TK.Or)) { Advance(); left = new BinExpr(BinOp.Or, left, ParseAnd(), To(s)); }
         return left;
     }
 
-    Expr ParseAnd()
+    private Expr ParseAnd()
     {
         int s = Cur.Span.Start;
         var left = ParseBitOr();
-        while (At(TK.And)) { Advance(); left = new BinExpr("&&", left, ParseBitOr(), To(s)); }
+        while (At(TK.And)) { Advance(); left = new BinExpr(BinOp.And, left, ParseBitOr(), To(s)); }
         return left;
     }
 
-    Expr ParseBitOr()
+    private Expr ParseBitOr()
     {
         int s = Cur.Span.Start;
         var left = ParseBitXor();
-        while (AtP("|")) { Advance(); left = new BinExpr("|", left, ParseBitXor(), To(s)); }
+        while (AtP("|")) { Advance(); left = new BinExpr(BinOp.BitOr, left, ParseBitXor(), To(s)); }
         return left;
     }
 
-    Expr ParseBitXor()
+    private Expr ParseBitXor()
     {
         int s = Cur.Span.Start;
         var left = ParseBitAnd();
-        while (AtP("^")) { Advance(); left = new BinExpr("^", left, ParseBitAnd(), To(s)); }
+        while (AtP("^")) { Advance(); left = new BinExpr(BinOp.BitXor, left, ParseBitAnd(), To(s)); }
         return left;
     }
 
-    Expr ParseBitAnd()
+    private Expr ParseBitAnd()
     {
         int s = Cur.Span.Start;
         var left = ParseEquality();
-        while (AtP("&")) { Advance(); left = new BinExpr("&", left, ParseEquality(), To(s)); }
+        while (AtP("&")) { Advance(); left = new BinExpr(BinOp.BitAnd, left, ParseEquality(), To(s)); }
         return left;
     }
 
-    Expr ParseEquality()
+    private Expr ParseEquality()
     {
         int s = Cur.Span.Start;
         var left = ParseRelational();
         while (At(TK.EqEq) || At(TK.NotEq))
         {
-            string op = Cur.Value; Advance();
+            var op = At(TK.EqEq) ? BinOp.Eq : BinOp.Ne;
+            Advance();
             left = new BinExpr(op, left, ParseRelational(), To(s));
         }
         return left;
     }
 
-    Expr ParseRelational()
+    private Expr ParseRelational()
     {
         int s = Cur.Span.Start;
         var left = ParseShift();
         while (AtP("<") || AtP(">") || At(TK.LtEq) || At(TK.GtEq))
         {
-            string op = Cur.Value; Advance();
+            var op = AtP("<") ? BinOp.Lt : AtP(">") ? BinOp.Gt : At(TK.LtEq) ? BinOp.Le : BinOp.Ge;
+            Advance();
             left = new BinExpr(op, left, ParseShift(), To(s));
         }
         return left;
     }
 
-    Expr ParseShift()
+    private Expr ParseShift()
     {
         int s = Cur.Span.Start;
         var left = ParseAdditive();
         while (At(TK.Shl) || At(TK.Shr))
         {
-            string op = Cur.Value; Advance();
+            var op = At(TK.Shl) ? BinOp.Shl : BinOp.Shr;
+            Advance();
             left = new BinExpr(op, left, ParseAdditive(), To(s));
         }
         return left;
     }
 
-    Expr ParseAdditive()
+    private Expr ParseAdditive()
     {
         int s = Cur.Span.Start;
         var left = ParseMultiplicative();
         while (AtP("+") || AtP("-"))
         {
-            string op = Cur.Value; Advance();
+            var op = AtP("+") ? BinOp.Add : BinOp.Sub;
+            Advance();
             left = new BinExpr(op, left, ParseMultiplicative(), To(s));
         }
         return left;
     }
 
-    Expr ParseMultiplicative()
+    private Expr ParseMultiplicative()
     {
         int s = Cur.Span.Start;
         var left = ParseAs();
         while (AtP("*") || AtP("/") || AtP("%"))
         {
-            string op = Cur.Value; Advance();
+            var op = AtP("*") ? BinOp.Mul : AtP("/") ? BinOp.Div : BinOp.Mod;
+            Advance();
             left = new BinExpr(op, left, ParseAs(), To(s));
         }
         return left;
@@ -1139,7 +1178,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses 'expr as Type' casts. Tighter than '*' so 'x * y as T' means 'x * (y as T)'.
     /// User-defined type casts use 'as'; primitive casts use the C-style '(PrimType)' form.
     /// </summary>
-    Expr ParseAs()
+    private Expr ParseAs()
     {
         int s = Cur.Span.Start;
         var expr = ParseUnary();
@@ -1151,7 +1190,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses prefix unary operators. '&' and '*' are only legal inside unsafe blocks but are accepted
     /// here; the type checker enforces the restriction.
     /// </summary>
-    Expr ParseUnary()
+    private Expr ParseUnary()
     {
         EnterDepth();
         var result = ParseUnaryInner();
@@ -1159,25 +1198,25 @@ sealed class Parser(IReadOnlyList<Token> tokens)
         return result;
     }
 
-    Expr ParseUnaryInner()
+    private Expr ParseUnaryInner()
     {
         int s = Cur.Span.Start;
-        if (AtP("!")) { Advance(); return new UnaryExpr("!", ParseUnary(), To(s)); }
-        if (AtP("~")) { Advance(); return new UnaryExpr("~", ParseUnary(), To(s)); }
-        if (AtP("-")) { Advance(); return new UnaryExpr("-", ParseUnary(), To(s)); }
+        if (AtP("!")) { Advance(); return new UnaryExpr(UnOp.Not, ParseUnary(), To(s)); }
+        if (AtP("~")) { Advance(); return new UnaryExpr(UnOp.BitNot, ParseUnary(), To(s)); }
+        if (AtP("-")) { Advance(); return new UnaryExpr(UnOp.Neg, ParseUnary(), To(s)); }
         if (AtP("&")) { Advance(); return new AddrOfExpr(ParseUnary(), To(s)); }
         if (AtP("*")) { Advance(); return new DerefExpr(ParseUnary(), To(s)); }
         return ParsePostfix();
     }
 
-    Expr ParsePostfix()
+    private Expr ParsePostfix()
     {
         int s = Cur.Span.Start;
         var expr = ParsePrimary();
         while (true)
         {
-            if (At(TK.Inc)) { Advance(); expr = new PostfixExpr("++", expr, To(s)); }
-            else if (At(TK.Dec)) { Advance(); expr = new PostfixExpr("--", expr, To(s)); }
+            if (At(TK.Inc)) { Advance(); expr = new PostfixExpr(PostfixOp.Inc, expr, To(s)); }
+            else if (At(TK.Dec)) { Advance(); expr = new PostfixExpr(PostfixOp.Dec, expr, To(s)); }
             else if (At(TK.Dot)) { Advance(); expr = new MemberAccessExpr(expr, Expect(TK.Ident).Value, To(s)); }
             else if (At(TK.LBrack)) { Advance(); var idx = ParseExpr(); Expect(TK.RBrack); expr = new IndexExpr(expr, idx, To(s)); }
             else if (At(TK.LParen)) { Advance(); var args = ParseArgList(); Expect(TK.RParen); expr = new CallExpr(expr, args, To(s)); }
@@ -1190,7 +1229,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a comma-separated argument list terminated by ')'. Returns an empty array immediately if
     /// ')' is already the current token, avoiding an allocation on every empty call.
     /// </summary>
-    Expr[] ParseArgList()
+    private Expr[] ParseArgList()
     {
         if (At(TK.RParen)) return [];
         List<Expr> args = [ParseArg()];
@@ -1202,7 +1241,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a single call argument. 'ref' is only valid at the call-argument level, not as a general
     /// unary prefix, so we handle it here over ParseUnary.
     /// </summary>
-    Expr ParseArg()
+    private Expr ParseArg()
     {
         int s = Cur.Span.Start;
         if (Try(TK.Ref)) return new RefArgExpr(ParseExpr(), To(s));
@@ -1213,7 +1252,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a primary expression. EnterDepth guards against pathological nesting like
     /// ((((((...)))))) producing a stack overflow without giving a clean diagnostic.
     /// </summary>
-    Expr ParsePrimary()
+    private Expr ParsePrimary()
     {
         EnterDepth();
         var result = ParsePrimaryInner();
@@ -1225,7 +1264,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Dispatches to the correct primary form: literal, ident, sizeof, default, new, array literal,
     /// grouped expression, primitive cast, or interpolated string.
     /// </summary>
-    Expr ParsePrimaryInner()
+    private Expr ParsePrimaryInner()
     {
         int s = Cur.Span.Start;
 
@@ -1297,7 +1336,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses an interpolated string. The lexer emits InterpStrStart, then alternating StrLit and
     /// Punct("{") ... Punct("}") pairs for embedded expressions, then InterpStrEnd.
     /// </summary>
-    InterpStrExpr ParseInterpStr(int s)
+    private InterpStrExpr ParseInterpStr(int s)
     {
         Advance(); // consume InterpStrStart
         List<Expr> parts = [];
@@ -1317,7 +1356,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// one another - 'new Foo(args) { init }' is legal. A bare 'new Type' with neither is valid for
     /// fixed-size array types like '[5]char' that carry their size in the type string.
     /// </summary>
-    NewExpr ParseNewExpr(int s)
+    private NewExpr ParseNewExpr(int s)
     {
         Expect(TK.New);
         string type = ParseTypeSpec();
@@ -1349,7 +1388,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a switch statement. Each 'case' arm carries one or more comma-separated labels and a
     /// block body. An optional 'default' arm catches all unmatched values.
     /// </summary>
-    SwitchStmt ParseSwitchStmt(int s)
+    private SwitchStmt ParseSwitchStmt(int s)
     {
         Expect(TK.Switch); Expect(TK.LParen); var scrut = ParseExpr(); Expect(TK.RParen);
         Expect(TK.LBrace);
@@ -1378,7 +1417,7 @@ sealed class Parser(IReadOnlyList<Token> tokens)
     /// Parses a match statement. Each 'case' arm names a union variant and optionally binds its
     /// payload fields. An optional 'default' arm catches unmatched variants.
     /// </summary>
-    MatchStmt ParseMatchStmt(int s)
+    private MatchStmt ParseMatchStmt(int s)
     {
         Expect(TK.Match); Expect(TK.LParen); var scrut = ParseExpr(); Expect(TK.RParen);
         Expect(TK.LBrace);
