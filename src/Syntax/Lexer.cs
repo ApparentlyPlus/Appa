@@ -6,9 +6,10 @@ using System.Runtime.CompilerServices;
 /// Thrown by the lexer or parser when source text can't be tokenized or parsed.
 /// Caught at every call site so it never escapes as an unhandled exception.
 /// </summary>
-sealed class ParseException(TextSpan span, string message) : Exception(message)
+internal sealed class ParseException(TextSpan span, string message, string code = Codes.Syntax) : Exception(message)
 {
     public TextSpan Span { get; } = span;
+    public string Code { get; } = code;
 }
 
 /// <summary>
@@ -16,7 +17,7 @@ sealed class ParseException(TextSpan span, string message) : Exception(message)
 /// One instance per file. Call Tokenize() once and discard.
 /// Man, .NET 10 is rad. I love records and primary constructors.
 /// </summary>
-sealed class Lexer(string src)
+internal sealed class Lexer(string src)
 {
     // Position pointer into the source string. _pp points to the index of the next character to read.
     private int _pp;
@@ -27,7 +28,7 @@ sealed class Lexer(string src)
     private readonly List<Token> _tokens = [];
 
     // Keyword lookup table. Maps keyword strings to their corresponding token kinds.
-    static readonly Dictionary<string, TK> kw = new()
+    private static readonly Dictionary<string, TK> kw = new()
     {
         ["import"]      = TK.Import,
         ["kernel"]      = TK.Kernel,
@@ -138,15 +139,28 @@ sealed class Lexer(string src)
     }
 
     // Helper methods for character inspection and token emission
-    char Cur => _pp < src.Length ? src[_pp] : '\0';
-    char Peek(int n=1) => (_pp + n) < src.Length ? src[_pp + n] : '\0';
-    void Advance(int n=1) => _pp += n;
+    private char Cur => _pp < src.Length ? src[_pp] : '\0';
+    private char Peek(int n = 1)
+    {
+        return (_pp + n) < src.Length ? src[_pp + n] : '\0';
+    }
+
+    private void Advance(int n = 1)
+    {
+        _pp += n;
+    }
 
     // Emits a token of the specified kind with the given value, using the current token start and position pointers to create a TextSpan.
-    void Emit(TK kind, string value) => _tokens.Add(new Token(kind, value, new TextSpan(_ts, _pp - _ts)));
+    private void Emit(TK kind, string value)
+    {
+        _tokens.Add(new Token(kind, value, new TextSpan(_ts, _pp - _ts)));
+    }
 
     // Throws a ParseException with the given message and a TextSpan covering the current token being read.
-    void Fail(string m) => throw new ParseException(new TextSpan(_ts, Math.Max(1, _pp - _ts)), m);
+    private void Fail(string m, string code = Codes.Syntax)
+    {
+        throw new ParseException(new TextSpan(_ts, Math.Max(1, _pp - _ts)), m, code);
+    }
 
     /// <summary>
     /// Reads the next token from the source string and adds it to the token list.
@@ -168,13 +182,18 @@ sealed class Lexer(string src)
         if (Cur == '/' && Peek() == '*')
         {
             // Consume block comment
+            _ts = _pp;
             Advance(2);
 
             // Keep consuming until we find the closing '*/' or reach the end of the source string
             while (_pp < src.Length - 1 && !(Cur == '*' && Peek() == '/')) Advance();
-            
-            // Consume the closing '*/' if we found it
-            Advance(2); 
+
+            // A comment that never closes would otherwise silently swallow the rest of the file.
+            if (!(Cur == '*' && Peek() == '/'))
+                Fail("unterminated block comment; missing closing '*/'", Codes.UnterminatedLiteral);
+
+            // Consume the closing '*/'
+            Advance(2);
             return;
         }
 
@@ -191,15 +210,16 @@ sealed class Lexer(string src)
 
             switch (nn)
             {
-                case "intrinsic": Emit(TK.AtIntrinsic, ReadParenArg()); return;
-                case "preamble": Emit(TK.AtPreamble, ReadParenArg()); return;
+                case "intrinsic": Emit(TK.AtIntrinsic, ReadParenArg("@intrinsic")); return;
+                case "preamble": Emit(TK.AtPreamble, ReadParenArg("@preamble")); return;
                 case "extern": Emit(TK.AtExtern, "@extern"); return;
                 case "environment": Emit(TK.AtEnvironment, "@environment"); return;
                 case "keep": Emit(TK.AtKeep, "@keep"); return;
                 default:
-                    // If we reach here, it means the annotation name isn't recognized. 
+                    // If we reach here, it means the annotation name isn't recognized.
                     // Throw a ParseException with a message indicating the unknown annotation and the expected ones.
-                    Fail($"unknown annotation '@{nn}'; expected '@intrinsic', '@preamble', '@extern', '@environment', or '@keep'");
+                    Fail($"unknown annotation '@{nn}'; expected '@intrinsic', '@preamble', '@extern', '@environment', or '@keep'",
+                        Codes.BadAnnotation);
                     return;
             }
         }
@@ -339,7 +359,7 @@ sealed class Lexer(string src)
     /// True when the next characters in src spell exactly kw and aren't followed
     /// by a letter, digit, or underscore (ie. it is a complete word boundary).
     /// </summary>
-    bool MatchKw(string kw)
+    private bool MatchKw(string kw)
     {
         // Check if the next characters in src match kw and aren't followed by an identifier part
         if (_pp + kw.Length > src.Length) return false;
@@ -355,24 +375,27 @@ sealed class Lexer(string src)
     /// <summary>
     /// Consumes whitespace characters starting from the current position in the source string.
     /// </summary>
-    void SkipWS() { while (_pp < src.Length && IsWhiteSpace(Cur)) Advance(); }
+    private void SkipWS() { while (_pp < src.Length && IsWhiteSpace(Cur)) Advance(); }
 
     /// <summary>
-    /// Reads an optional (identifier) argument after an annotation keyword, like @intrinsic(retain). Returns "" when absent.
+    /// Reads the required (identifier) argument after an annotation keyword, like @intrinsic(retain).
+    /// A missing, empty, or unclosed argument list is a lex-time error.
     /// </summary>
-    string ReadParenArg()
+    private string ReadParenArg(string ann)
     {
         SkipWS();
-        if (Cur != '(') return "";
-        Advance(); 
+        if (Cur != '(') Fail($"'{ann}' requires a parenthesized argument, e.g. {ann}(name)", Codes.BadAnnotation);
+        Advance();
         SkipWS();
         int s = _pp;
 
         // Read until we find a character that isn't part of an identifier (letter, digit, or underscore)
         while (_pp < src.Length && IsIdentPart(Cur)) Advance();
         string arg = src[s.._pp];
+        if (arg.Length == 0) Fail($"'{ann}' argument must be a name, e.g. {ann}(name)", Codes.BadAnnotation);
         SkipWS();
-        if (Cur == ')') Advance();
+        if (Cur != ')') Fail($"missing ')' after '{ann}({arg}'", Codes.BadAnnotation);
+        Advance();
         return arg;
     }
 
@@ -381,7 +404,7 @@ sealed class Lexer(string src)
     /// Understands C style line comments, block comments, and string/char literals
     /// so a brace inside any of those doesn't alter the nesting depth.
     /// </summary>
-    string ReadBalanced()
+    private string ReadBalanced()
     {
         Advance(); // opening {
         int start = _pp;
@@ -422,14 +445,14 @@ sealed class Lexer(string src)
         }
 
         // If we reached the end of the source string and depth is still greater than 0, it means we have an unterminated native block. Throw a ParseException in that case.
-        if (depth > 0) Fail("Unterminated native block, missing closing '}'");
+        if (depth > 0) Fail("Unterminated native block, missing closing '}'", Codes.UnterminatedLiteral);
         return src[start..(_pp - 1)];
     }
 
     /// <summary>
     /// Reads an identifier or keyword from the source string starting at the current position.
     /// </summary>
-    void ReadID()
+    private void ReadID()
     {
         // Save the starting position of the identifier
         int start = _pp;
@@ -469,8 +492,11 @@ sealed class Lexer(string src)
         if (Cur == '0' && (Peek() == 'x' || Peek() == 'X'))
         {
             Advance(2);
+            int digits = _pp;
             while (_pp < src.Length && IsHexDigit(Cur)) Advance();
+            if (_pp == digits) Fail("hex literal '0x' has no digits", Codes.BadNumber);
             ReadIntSuffix();
+            if (IsIdentPart(Cur)) Fail($"invalid character '{Cur}' in hex literal", Codes.BadNumber);
             Emit(TK.IntLit, src[start.._pp]);
             return;
         }
@@ -501,11 +527,13 @@ sealed class Lexer(string src)
         if (isFloat)
         {
             if (Cur == 'f' || Cur == 'F') Advance(); // single-precision suffix
+            if (IsIdentPart(Cur)) Fail($"invalid suffix on float literal (found '{Cur}' after '{src[start.._pp]}')", Codes.BadNumber);
             Emit(TK.FloatLit, src[start.._pp]);
         }
         else
         {
             ReadIntSuffix();
+            if (IsIdentPart(Cur)) Fail($"invalid suffix on integer literal (found '{Cur}' after '{src[start.._pp]}')", Codes.BadNumber);
             Emit(TK.IntLit, src[start.._pp]);
         }
     }
@@ -572,7 +600,7 @@ sealed class Lexer(string src)
 
                 // If we reached the end of the source string and brdepth is still greater than 0,
                 // it means we have an unterminated '{' in the interpolated string. Throw a ParseException in that case.
-                if (brdepth > 0) Fail("unterminated '{' in interpolated string");
+                if (brdepth > 0) Fail("unterminated '{' in interpolated string", Codes.UnterminatedLiteral);
 
                 // emit closing '}'
                 _ts = _pp; Advance();
@@ -583,6 +611,7 @@ sealed class Lexer(string src)
             // brace in the emitted text instead of starting a real interpolation.
             else
             {
+                _ts = _pp;
                 int start = _pp;
                 var sb = new System.Text.StringBuilder();
                 while (_pp < src.Length && Cur != '"' && Cur != '\n' && !(Cur == '{' && Peek() != '{'))
@@ -593,7 +622,7 @@ sealed class Lexer(string src)
                     {
                         Advance();
                         if (_pp >= src.Length) break;
-                        if (!TryEscape(Cur, out _)) Fail($"unrecognized escape '\\{Cur}' in interpolated string");
+                        if (!TryEscape(Cur, out _)) Fail($"unrecognized escape '\\{Cur}' in interpolated string", Codes.BadEscape);
                         Advance();
                     }
                     else Advance();
@@ -607,7 +636,7 @@ sealed class Lexer(string src)
             }
         }
 
-        if (Cur != '"') Fail("unterminated interpolated string");
+        if (Cur != '"') Fail("unterminated interpolated string", Codes.UnterminatedLiteral);
 
         // emit closing '"'
         _ts = _pp; Advance();
@@ -629,14 +658,14 @@ sealed class Lexer(string src)
             {
                 Advance();
                 if (_pp >= src.Length) break;
-                if (!TryEscape(Cur, out _)) Fail($"unrecognized escape '\\{Cur}' in string literal");
+                if (!TryEscape(Cur, out _)) Fail($"unrecognized escape '\\{Cur}' in string literal", Codes.BadEscape);
                 Advance();
             }
             else Advance();
         }
 
         // If we reached the end of the source string or a newline without finding a closing quote, throw a ParseException for an unterminated string literal.
-        if (Cur != '"') Fail("unterminated string literal");
+        if (Cur != '"') Fail("unterminated string literal", Codes.UnterminatedLiteral);
         Advance(); // closing "
         return src[start.._pp];
     }
@@ -653,15 +682,15 @@ sealed class Lexer(string src)
         if (Cur == '\\')
         {
             Advance();
-            if (!TryEscape(Cur, out char e)) Fail($"unrecognized escape '\\{Cur}' in char literal");
+            if (!TryEscape(Cur, out char e)) Fail($"unrecognized escape '\\{Cur}' in char literal", Codes.BadEscape);
             val = e; Advance();
         }
-        else if (Cur == '\'') Fail("empty char literal");
-        else if (Cur == '\n' || _pp >= src.Length) Fail("unterminated char literal");
+        else if (Cur == '\'') Fail("empty char literal", Codes.UnterminatedLiteral);
+        else if (Cur == '\n' || _pp >= src.Length) Fail("unterminated char literal", Codes.UnterminatedLiteral);
         else { val = Cur; Advance(); }
 
         // Ensure the character literal contains exactly one character
-        if (Cur != '\'') Fail("char literal must hold exactly one character");
+        if (Cur != '\'') Fail("char literal must hold exactly one character", Codes.UnterminatedLiteral);
         Advance(); // closing '
         
         string vstr = (val >= 0 && val < 256) ? chrstrs[val] : val.ToString();
@@ -671,14 +700,26 @@ sealed class Lexer(string src)
     // Helper methods for character classification
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsWhiteSpace(char c) => c == ' ' || (c >= '\t' && c <= '\r');
+    private static bool IsWhiteSpace(char c)
+    {
+        return c == ' ' || (c >= '\t' && c <= '\r');
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsIDStart(char c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    private static bool IsIDStart(char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsIdentPart(char c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-    
+    private static bool IsIdentPart(char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsHexDigit(char c) => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    private static bool IsHexDigit(char c)
+    {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
 }
