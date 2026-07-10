@@ -403,7 +403,7 @@ internal record IrIf(IrExpr Cond, IrBlock Then, IrBlock? Else) : IrStmt;
 
 internal record IrWhile(IrExpr Cond, IrBlock Body) : IrStmt;
 
-internal record IrFor(IrStmt? Init, IrExpr? Cond, IrExpr? Step, IrBlock Body) : IrStmt;
+internal record IrFor(IrStmt? Init, IrExpr? Cond, IrStmt? Step, IrBlock Body) : IrStmt;
 
 internal record IrForIn(string Var, IrType ElemType, string LenCName, string GetCName,
                IrExpr Collection, IrBlock Body, int ArraySize = -1) : IrStmt;

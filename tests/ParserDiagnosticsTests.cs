@@ -19,12 +19,19 @@ public class ParserDiagnosticsTests
     [Theory]
     [InlineData("func F() { for (let int i = 0; i < 5; i = i + 1) { } }")]
     [InlineData("func F() { for (let int i = 0; i < 5; i += 1) { } }")]
-    public void AssignmentInForStepGetsTargetedDiagnostic(string src)
+    [InlineData("func F() { for (let int i = 10; i > 0; i >>= 1) { } }")]
+    public void ForStepAssignParses(string src)
     {
-        var ex = Parse(src);
-        Assert.Equal(Codes.AssignInExpr, ex.Code);
-        Assert.Contains("assignment is a statement", ex.Message);
-        Assert.Contains("i++", ex.Message);
+        var func = Assert.IsType<FuncDecl>(SingleFileCompile.Parse(src).Items[0]);
+        var forStmt = Assert.IsType<ForStmt>(((BlockBody)func.Body).Block.Stmts[0]);
+        Assert.IsType<AssignStmt>(forStmt.Step);
+    }
+
+    [Fact]
+    public void LetInForStepRejected()
+    {
+        var ex = Parse("func F() { for (let int i = 0; i < 5; let int j = 0) { } }");
+        Assert.Contains("cannot declare a variable in the for-loop step", ex.Message);
     }
 
     [Theory]
