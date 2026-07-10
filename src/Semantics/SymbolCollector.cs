@@ -4,25 +4,25 @@ namespace Appa;
 
 // Result of declaration collection: the populated SymbolTable and the auxiliary
 // set the resolver needs.
-record CollectionResult(SymbolTable Sym, HashSet<string> HasInit, HashSet<string> PreDefinedStructs,
+internal record CollectionResult(SymbolTable Sym, HashSet<string> HasInit, HashSet<string> PreDefinedStructs,
                                                     HashSet<string> OpaqueFieldClasses, DiagnosticBag Diag);
 
 // Pass 1 - declaration collection. Populates the SymbolTable with classes, fields,
 // methods, operators, free functions, throws registrations, and @intrinsic bindings.
-sealed class SymbolCollector(DiagnosticBag diag)
+internal sealed class SymbolCollector(DiagnosticBag diag)
 {
-    readonly SymbolTable _sym = new();
-    readonly HashSet<string> _hasInit = [];
-    readonly HashSet<string> _declaredClasses = [];
-    readonly Dictionary<string, HashSet<string>> _fldNames = [];
-    readonly Dictionary<string, HashSet<string>> _mthNames = [];
-    readonly Dictionary<string, HashSet<string>> _mthSigs = [];
-    readonly HashSet<string> _funcs = [];
-    readonly HashSet<string> _fnSigs = [];
-    readonly HashSet<(string File, string Sig)>  _privFnSigs  = [];
-    readonly HashSet<string> _extFuncs = [];
-    readonly HashSet<string> _preStructs = [];
-    readonly HashSet<string> _opaqueCls = [];
+    private readonly SymbolTable _sym = new();
+    private readonly HashSet<string> _hasInit = [];
+    private readonly HashSet<string> _declaredClasses = [];
+    private readonly Dictionary<string, HashSet<string>> _fldNames = [];
+    private readonly Dictionary<string, HashSet<string>> _mthNames = [];
+    private readonly Dictionary<string, HashSet<string>> _mthSigs = [];
+    private readonly HashSet<string> _funcs = [];
+    private readonly HashSet<string> _fnSigs = [];
+    private readonly HashSet<(string File, string Sig)>  _privFnSigs  = [];
+    private readonly HashSet<string> _extFuncs = [];
+    private readonly HashSet<string> _preStructs = [];
+    private readonly HashSet<string> _opaqueCls = [];
 
     public CollectionResult Collect(List<(string path, Program prog)> programs)
     {
@@ -36,7 +36,13 @@ sealed class SymbolCollector(DiagnosticBag diag)
         return new CollectionResult(_sym, _hasInit, _preStructs, _opaqueCls, diag);
     }
 
-    void BindIntrinsics(Annotation[]? anns, string cName, string file, TextSpan span, bool allowKeep = false)
+    /// <summary>
+    /// Bind any @intrinsic(role) annotations to the C name the symbol is emitted under. Validates the
+    /// role and rejects double-binding. @builtin(name) is bound the same way when allowBuiltin is set
+    /// (classes and native types only).
+    /// </summary>
+    private void BindIntrinsics(Annotation[]? anns, string cName, string file, TextSpan span,
+        bool allowKeep = false, bool allowBuiltin = false)
     {
         if (anns == null) return;
         foreach (var a in anns)
@@ -45,6 +51,21 @@ sealed class SymbolCollector(DiagnosticBag diag)
             {
                 if (!allowKeep)
                     diag.Error(Codes.WrongAnnotationKind, file, span, "'@keep' has no effect here; it only matters on a free function or a class");
+                continue;
+            }
+            if (a is BuiltinAnnotation ba)
+            {
+                if (!allowBuiltin)
+                {
+                    diag.Error(Codes.WrongAnnotationKind, file, span, "'@builtin' has no effect here; it only matters on a class or native type");
+                    continue;
+                }
+                if (!BuiltinTypes.All.Contains(ba.Name))
+                    diag.Error(Codes.UnknownIntrinsic, file, span, $"unknown @builtin type '{ba.Name}'");
+                else if (_sym.Builtins.TryGetValue(ba.Name, out var prevB) && prevB != cName)
+                    diag.Error(Codes.DuplicateIntrinsic, file, span, $"@builtin({ba.Name}) is already bound to '{prevB}'");
+                else
+                    _sym.Builtins[ba.Name] = cName;
                 continue;
             }
             if (a is not IntrinsicAnnotation ia)
@@ -61,7 +82,7 @@ sealed class SymbolCollector(DiagnosticBag diag)
         }
     }
 
-    void P1Top(TopLevel item, string file)
+    private void P1Top(TopLevel item, string file)
     {
         switch (item)
         {
@@ -101,7 +122,7 @@ sealed class SymbolCollector(DiagnosticBag diag)
         }
     }
 
-    void P1Class(ClassDecl cd, string file)
+    private void P1Class(ClassDecl cd, string file)
     {
         // Throw an error if the class name is already declared, but still register it so the resolver can find it.
         if (!_declaredClasses.Add(cd.Name))
@@ -110,6 +131,10 @@ sealed class SymbolCollector(DiagnosticBag diag)
         // Register the class in the symbol table, and if it's a module, add it to the modules set.
         _sym.RegisterClass(cd.Name, file);
         if (cd.IsModule) _sym.Modules.Add(cd.Name);
+
+        // Bind any @builtin(name) annotation to this class's readable Gata name - the
+        // resolver compares against this name throughout, not the (not-yet-assigned) C name.
+        BindIntrinsics(cd.Annotations, cd.Name, file, cd.Span, allowBuiltin: true);
 
         var fieldNames = _fldNames.TryGetValue(cd.Name, out var fs)  ? fs : (_fldNames[cd.Name]  = []);
         var methodNames = _mthNames.TryGetValue(cd.Name, out var ms) ? ms : (_mthNames[cd.Name] = []);
@@ -182,7 +207,7 @@ sealed class SymbolCollector(DiagnosticBag diag)
         }
     }
 
-    void P1Func(FuncDecl fd, string file)
+    private void P1Func(FuncDecl fd, string file)
     {
         // `static` only means anything on a class/module method; it's a category
         // error on a free function, not a redundant-but-harmless spelling.
@@ -219,22 +244,22 @@ sealed class SymbolCollector(DiagnosticBag diag)
         if (fd.Throws) _sym.RegisterThrows(fd.ReturnType ?? "int");
     }
 
-    void P1NativeType(NativeTypeDecl nd, string file)
+    private void P1NativeType(NativeTypeDecl nd, string file)
     {
         if (!_declaredClasses.Add(nd.Name))
             diag.Error(Codes.DuplicateName, file, nd.Span, $"type '{nd.Name}' is already declared");
         _sym.RegisterClass(nd.Name, file);
         _preStructs.Add(nd.Name);
-        BindIntrinsics(nd.Annotations, Mangler.Class(nd.Name), file, nd.Span);
+        BindIntrinsics(nd.Annotations, Mangler.Class(nd.Name), file, nd.Span, allowBuiltin: true);
     }
 
-    void ScanNativeForStructs(string raw)
+    private void ScanNativeForStructs(string raw)
     {
         foreach (var name in NativeC.ScanStructs(raw))
             _preStructs.Add(name);
     }
 
-    void P1Extern(ExternFuncDecl ed, string file)
+    private void P1Extern(ExternFuncDecl ed, string file)
     {
         // Re-declaring the same extern across files is harmless; clashing with a
         // defined Gata function isn't.

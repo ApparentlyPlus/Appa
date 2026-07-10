@@ -178,7 +178,7 @@ internal static class Pipeline
     /// </summary>
     public static void ValidateFloor(IrModule module, DiagnosticBag diag)
     {
-        var probe = new EnvProbe();
+        var probe = new EnvProbe(module.Symbols);
         probe.Run(module);
 
         // The topology launcher calls _env_proc_create/_env_thread_spawn directly - that's
@@ -186,10 +186,10 @@ internal static class Pipeline
         // a launcher will actually be emitted (dual-realm: kernel + user both present).
         if (module.Processes.Count > 0 && module.HasKernelRealm && module.HasUserRealm)
         {
-            probe.Refs.Add("_env_proc_create");
-            probe.Refs.Add("_env_thread_spawn");
+            probe.Refs.Add(module.Symbols.IntrinsicOrNull(Roles.EnvProcCreate) ?? "_env_proc_create");
+            probe.Refs.Add(module.Symbols.IntrinsicOrNull(Roles.EnvThreadSpawn) ?? "_env_thread_spawn");
             if (module.Processes.Any(p => p.Mode == "background"))
-                probe.Refs.Add("_env_proc_hide");
+                probe.Refs.Add(module.Symbols.IntrinsicOrNull(Roles.EnvProcHide) ?? "_env_proc_hide");
         }
         if (probe.Refs.Count == 0) return;
 
@@ -203,22 +203,62 @@ internal static class Pipeline
                     $"the active environment's @preamble provides no definition of '{name}'; add one (the environment file, not your Gata source, is incomplete)");
     }
 
-    public static void ValidateStructure(List<(string path, Appa.Program prog)> programs, DiagnosticBag diag)
+    /// <summary>
+    /// Validates the build's realm structure against its target. GatOS requires exactly one kernel
+    /// block with exactly one entry func (any number of user blocks). Hosted forbids any kernel block
+    /// and requires exactly one user block with exactly one entry func. With no target (loose
+    /// --pure-transpile mode), the target-agnostic GatOS-shaped rule applies, since there's no target
+    /// signal to react to.
+    /// </summary>
+    public static void ValidateStructure(List<(string path, Appa.Program prog)> programs, Target? target, DiagnosticBag diag)
     {
         if (diag.HasErrors) return;
 
         var kBlocks = new List<(string file, TextSpan span)>();
-        var entries = new List<(string file, TextSpan span)>();
+        var uBlocks = new List<(string file, TextSpan span, TopLevel[] items)>();
 
         foreach (var (path, prog) in programs)
             foreach (var item in prog.Items)
                 if (item is ContextDecl c && c.Kind == "kernel")
-                {
                     kBlocks.Add((path, c.Span));
+                else if (item is ContextDecl u && u.Kind == "user")
+                    uBlocks.Add((path, u.Span, u.Items));
+
+        if (target == Target.Hosted)
+        {
+            foreach (var (file, span) in kBlocks)
+                diag.Error(Codes.KernelBlockInHosted, file, span, "a 'kernel { }' block is not allowed in a Hosted build");
+
+            if (uBlocks.Count == 0)
+            {
+                diag.Error(Codes.MissingUserRealm, "", TextSpan.None, "no 'user { }' block found in any .g file - a Hosted build requires exactly one");
+                return;
+            }
+            foreach (var (file, span, _) in uBlocks.Skip(1))
+                diag.Error(Codes.DuplicateUserRealm, file, span, "only one 'user { }' block may exist in a Hosted build");
+
+            var entries = new List<(string file, TextSpan span)>();
+            foreach (var inner in uBlocks[0].items)
+                if (inner is FuncDecl { IsEntry: true } ef)
+                    entries.Add((uBlocks[0].file, ef.Span));
+
+            if (entries.Count == 0)
+                diag.Error(Codes.MissingUserEntry, uBlocks[0].file, uBlocks[0].span,
+                    "the 'user { }' block declares no 'entry func'");
+            else
+                foreach (var (file, span) in entries.Skip(1))
+                    diag.Error(Codes.DuplicateUserEntry, file, span, "the 'user { }' block declares more than one 'entry func'");
+            return;
+        }
+
+        // GatOS, or no target (loose transpile mode): the original kernel-block rule.
+        var kernelEntryFuncs = new List<(string file, TextSpan span)>();
+        foreach (var (path, prog) in programs)
+            foreach (var item in prog.Items)
+                if (item is ContextDecl c && c.Kind == "kernel")
                     foreach (var inner in c.Items)
                         if (inner is FuncDecl { IsEntry: true } ef)
-                            entries.Add((path, ef.Span));
-                }
+                            kernelEntryFuncs.Add((path, ef.Span));
 
         if (kBlocks.Count == 0)
         {
@@ -229,11 +269,11 @@ internal static class Pipeline
         foreach (var (file, span) in kBlocks.Skip(1))
             diag.Error(Codes.DuplicateContext, file, span, "only one 'kernel { }' block may exist in the project");
 
-        if (entries.Count == 0)
+        if (kernelEntryFuncs.Count == 0)
             diag.Error(Codes.MissingEntryPoint, kBlocks[0].file, kBlocks[0].span,
                 "the 'kernel { }' block declares no 'entry func'");
         else
-            foreach (var (file, span) in entries.Skip(1))
+            foreach (var (file, span) in kernelEntryFuncs.Skip(1))
                 diag.Error(Codes.DuplicateName, file, span, "the 'kernel { }' block declares more than one 'entry func'");
     }
 
@@ -348,7 +388,7 @@ internal static class Pipeline
 }
 
 // Collects every `_env_*` floor bind referenced anywhere in the lowered IR.
-sealed class EnvProbe : IrRewriter
+sealed class EnvProbe(SymbolTable sym) : IrRewriter
 {
     public readonly HashSet<string> Refs = [];
 
@@ -358,10 +398,14 @@ sealed class EnvProbe : IrRewriter
         return base.RewriteExpr(e);
     }
 
+    /// <summary>
+    /// Collects debug/panic statements' bound C names (never a hardcoded literal - whatever libgata's
+    /// @intrinsic(env_debug)/@intrinsic(env_panic) resolve to).
+    /// </summary>
     protected override IrStmt RewriteStmt(IrStmt s)
     {
-        if (s is IrDebug) Refs.Add("_env_dbg");
-        if (s is IrPanic) Refs.Add("_env_panic");
+        if (s is IrDebug) Refs.Add(sym.IntrinsicOrNull(Roles.EnvDebug) ?? "_env_dbg");
+        if (s is IrPanic) Refs.Add(sym.IntrinsicOrNull(Roles.EnvPanic) ?? "_env_panic");
         return base.RewriteStmt(s);
     }
 
