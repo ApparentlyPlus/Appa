@@ -747,6 +747,8 @@ internal sealed class TypeResolver(
         if (e.Type.IsString) return e;
         if (e.Type.IsFloat)
             return new IrStaticCall(Intrinsic(Roles.StringifyFloat, ctx, e.Span), IrType.String, [e]) { Span = e.Span };
+        if (e.Type.IsChar)
+            return new IrStaticCall(Intrinsic(Roles.StringifyChar, ctx, e.Span), IrType.String, [e]) { Span = e.Span };
         if (e.Type.IsNumeric)
             return new IrStaticCall(Intrinsic(Roles.StringifyInt, ctx, e.Span), IrType.String, [e]) { Span = e.Span };
         var cls = ClassNameOf(e.Type);
@@ -2310,7 +2312,7 @@ internal sealed class TypeResolver(
                 {
                     if (!IsOpaqueStruct(objName))
                         diag.Error(Codes.UndefinedMethod, ctx.File, ce.Span,
-                            $"'{Mangler.DisplayName(objName)}' has no method '{ma.Member}'");
+                            $"'{Mangler.DisplayName(objName)}' has no method '{ma.Member}'{Suggest.Hint(ma.Member, sym.MethodNames(objName))}");
                 }
                 else if (msym.Sig is { IsStatic: false })
                     diag.Error(Codes.StaticOnInstance, ctx.File, ce.Span,
@@ -2342,7 +2344,7 @@ internal sealed class TypeResolver(
                     }
                     if (!IsOpaqueStruct(cls))
                         diag.Error(Codes.UndefinedMethod, ctx.File, ce.Span,
-                            $"'{Mangler.DisplayName(cls)}' has no method '{ma.Member}'");
+                            $"'{Mangler.DisplayName(cls)}' has no method '{ma.Member}'{Suggest.Hint(ma.Member, sym.MethodNames(cls))}");
                 }
                 else if (msym.Sig is { IsStatic: true })
                     diag.Error(Codes.InstanceOnStatic, ctx.File, ce.Span,
@@ -2363,7 +2365,7 @@ internal sealed class TypeResolver(
             return new IrInstanceCall(recv, Mangler.FreeFunc(ma.Member, [], false, false, false), IrType.Void, args);
         }
 
-        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: name(args)
+        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: name(args)
         if (ce.Callee is IdentExpr id)
         {
             // local variable holding a function pointer shadows any free function of the same name
