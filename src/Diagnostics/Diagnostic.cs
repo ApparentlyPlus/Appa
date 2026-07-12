@@ -4,7 +4,7 @@ using System.Text;
 /// <summary>
 /// ANSI escape codes for terminal output.
 /// </summary>
-static class EscapeCodes
+internal static class EscapeCodes
 {
     public const string NC      = "\x1b[0m";
     public const string GREEN   = "\x1b[1;32m";
@@ -20,21 +20,30 @@ static class EscapeCodes
 /// Severity of a diagnostic, either warning or error. Warnings don't prevent compilation, but
 /// errors do.
 /// </summary>
-enum Severity { Warning, Error }
+internal enum Severity { Warning, Error }
 
 /// <summary>
 /// Where a diagnostic points. A file and the TextSpan to underline.
 /// </summary>
-readonly record struct Loc(string File, TextSpan Span);
+internal readonly record struct Loc(string File, TextSpan Span);
 
-// 
-sealed record Diagnostic(Severity Severity, string Code, string Message, Loc Loc);
+/// <summary>
+/// A diagnostic is data. It consists of a stable code, a severity, a concise message, and a
+/// location. The message states the problem outright. Hints are optional, separate lines of
+/// suggested fixes, rendered after the source snippet a la rustc's "= help:" lines -- they belong
+/// here, not appended into Message, because Message must state the fault; the fix is a distinct
+/// kind of claim and can be entirely absent.
+/// </summary>
+internal sealed record Diagnostic(Severity Severity, string Code, string Message, Loc Loc, string[] Hints)
+{
+    public Diagnostic(Severity Severity, string Code, string Message, Loc Loc) : this(Severity, Code, Message, Loc, []) { }
+}
 
 /// <summary>
 /// All our diagnostic codes live here; Each code is a string that starts with "G" followed by a
 /// three digit number.
 /// </summary>
-static class Codes
+internal static class Codes
 {
     public const string File                  = "G000";
     public const string DuplicateContext      = "G001";
@@ -96,6 +105,7 @@ static class Codes
     public const string DuplicateUserRealm     = "G057";
     public const string MissingUserEntry       = "G058";
     public const string DuplicateUserEntry     = "G059";
+    public const string MissingProcessMode     = "G060";
 }
 
 /// <summary>
@@ -120,9 +130,9 @@ internal static class Suggest
         return bestDist <= maxAllowed ? best : null;
     }
 
-    public static string Hint(string typed, IEnumerable<string> candidates)
+    public static string[]? Hints(string typed, IEnumerable<string> candidates)
     {
-        return Closest(typed, candidates) is { } best ? $" — did you mean '{best}'?" : "";
+        return Closest(typed, candidates) is { } best ? [$"did you mean '{best}'?"] : null;
     }
 
     private static int Distance(string a, string b)
@@ -149,7 +159,7 @@ internal static class Suggest
 /// Collects diagnostics during compilation. It can render them in a human readable format, with
 /// source code context and ANSI colors.
 /// </summary>
-sealed class DiagnosticBag(SourceSet sources)
+internal sealed class DiagnosticBag(SourceSet sources)
 {
     private readonly List<Diagnostic> _d = [];
     private int _errCount;
@@ -166,23 +176,26 @@ sealed class DiagnosticBag(SourceSet sources)
     public int ErrorCount => _errCount;
     public int WarningCount => _warnCount;
 
-    public void Error(string code, string file, TextSpan span, string message)
+    public void Error(string code, string file, TextSpan span, string message, string[]? hints = null)
     {
-        _d.Add(new Diagnostic(Severity.Error, code, message, new Loc(file, span)));
+        _d.Add(new Diagnostic(Severity.Error, code, message, new Loc(file, span), hints ?? []));
         _errCount++;
     }
 
     /// <summary>
-    /// Adds a warning diagnostic to the bag.
+    /// Adds a warning diagnostic to the bag. Hints are optional "= help:" lines rendered after the
+    /// source snippet.
     /// </summary>
-    public void Warn(string code, string file, TextSpan span, string message)
+    public void Warn(string code, string file, TextSpan span, string message, string[]? hints = null)
     {
-        _d.Add(new Diagnostic(Severity.Warning, code, message, new Loc(file, span)));
+        _d.Add(new Diagnostic(Severity.Warning, code, message, new Loc(file, span), hints ?? []));
         _warnCount++;
     }
 
-    public int LineOf(Diagnostic d) =>
-        sources.Get(d.Loc.File) is { } s && !d.Loc.Span.IsNone ? s.LineCol(d.Loc.Span.Start).Line : 0;
+    public int LineOf(Diagnostic d)
+    {
+        return sources.Get(d.Loc.File) is { } s && !d.Loc.Span.IsNone ? s.LineCol(d.Loc.Span.Start).Line : 0;
+    }
 
     /// <summary>
     /// Renders a diagnostic as a string, with source code context and ANSI colors. If the source file
@@ -220,6 +233,13 @@ sealed class DiagnosticBag(SourceSet sources)
                 .Append(EscapeCodes.NC)
                 .Append(": ")
                 .Append(d.Message);
+            foreach (var hint in d.Hints)
+                sb.AppendLine()
+                    .Append(EscapeCodes.CYAN)
+                    .Append("help")
+                    .Append(EscapeCodes.NC)
+                    .Append(": ")
+                    .Append(hint);
             return sb.ToString();
         }
 
@@ -276,6 +296,32 @@ sealed class DiagnosticBag(SourceSet sources)
             .Append(color)
             .Append('^', caretLen)
             .Append(EscapeCodes.NC);
+
+        // Render each hint as a rustc-style "= help: ..." line under a blank gutter row.
+        if (d.Hints.Length > 0)
+        {
+            sb.AppendLine()
+                .Append(' ', gutterlen)
+                .Append(' ')
+                .Append(EscapeCodes.BLUE)
+                .Append('|')
+                .Append(EscapeCodes.NC);
+            for (int i = 0; i < d.Hints.Length; i++)
+            {
+                sb.AppendLine()
+                    .Append(' ', gutterlen)
+                    .Append(' ')
+                    .Append(EscapeCodes.BLUE)
+                    .Append('=')
+                    .Append(EscapeCodes.NC)
+                    .Append(' ')
+                    .Append(EscapeCodes.CYAN)
+                    .Append("help")
+                    .Append(EscapeCodes.NC)
+                    .Append(": ")
+                    .Append(d.Hints[i]);
+            }
+        }
 
         return sb.ToString();
     }
