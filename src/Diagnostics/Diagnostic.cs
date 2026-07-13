@@ -128,9 +128,15 @@ internal static class Suggest
         return bestDist <= maxAllowed ? best : null;
     }
 
-    public static string Hint(string typed, IEnumerable<string> candidates)
+    /// <summary>
+    /// Returns a one-element "did you mean 'X'?" hints array for Diagnostic's separate hints line, or
+    /// an empty array if typed has no close-enough match among candidates. Callers pass this to
+    /// diag.Error's hints parameter, not the message - it renders on its own "= help:" line rather
+    /// than appended to the error text.
+    /// </summary>
+    public static string[] Hints(string typed, IEnumerable<string> candidates)
     {
-        return Closest(typed, candidates) is { } best ? $" — did you mean '{best}'?" : "";
+        return Closest(typed, candidates) is { } best ? [$"did you mean '{best}'?"] : [];
     }
 
     private static int Distance(string a, string b)

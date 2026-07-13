@@ -42,7 +42,8 @@ public class ParserDiagnosticsTests
     {
         var ex = Parse(src);
         Assert.Equal(Codes.AssignInExpr, ex.Code);
-        Assert.Contains("did you mean '=='?", ex.Message);
+        Assert.DoesNotContain("did you mean", ex.Message);
+        Assert.Contains("did you mean '=='?", ex.Hints);
     }
 
     [Theory]
@@ -139,6 +140,61 @@ public class ParserDiagnosticsTests
         Assert.Equal(Codes.BadDeclHeader, ex.Code);
         Assert.Contains("'Foo'", ex.Message);
         Assert.Contains("before 'func'", ex.Message);
+    }
+
+    [Fact]
+    public void TrailingReturnTypeOnMethodNamesTheMethod()
+    {
+        var ex = Parse("class C { func Foo() -> int { return 1; } }");
+        Assert.Equal(Codes.BadDeclHeader, ex.Code);
+        Assert.Contains("'Foo'", ex.Message);
+        Assert.Contains("before 'func'", ex.Message);
+    }
+
+    [Fact]
+    public void TrailingReturnTypeOnOperatorNamesTheOperator()
+    {
+        var ex = Parse("class C { operator func +(C other) -> C { return self; } }");
+        Assert.Equal(Codes.BadDeclHeader, ex.Code);
+        Assert.Contains("'+'", ex.Message);
+        Assert.Contains("after 'operator'", ex.Message);
+    }
+
+    [Fact]
+    public void LeadingReturnOnOperator()
+    {
+        var prog = SingleFileCompile.Parse("class C { operator C func +(C other) { return self; } }");
+        var cls = Assert.IsType<ClassDecl>(prog.Items[0]);
+        var op = Assert.IsType<OperatorDecl>(cls.Members[0]);
+        Assert.Equal("+", op.Op);
+        Assert.Equal("C", op.ReturnType);
+    }
+
+    [Fact]
+    public void TrailingReturnTypeOnExternNamesTheFunction()
+    {
+        var ex = Parse("@extern func F() -> int;");
+        Assert.Equal(Codes.BadDeclHeader, ex.Code);
+        Assert.Contains("'F'", ex.Message);
+        Assert.Contains("before 'func'", ex.Message);
+    }
+
+    [Fact]
+    public void LeadingReturnOnExtern()
+    {
+        var prog = SingleFileCompile.Parse("@extern int func F();");
+        var ext = Assert.IsType<ExternFuncDecl>(prog.Items[0]);
+        Assert.Equal("int", ext.ReturnType);
+    }
+
+    [Fact]
+    public void FunctionPointerReturnTypeOnOperatorParses()
+    {
+        var prog = SingleFileCompile.Parse("class C { operator func(int) -> int func +(C other) { return null; } }");
+        var cls = Assert.IsType<ClassDecl>(prog.Items[0]);
+        var op = Assert.IsType<OperatorDecl>(cls.Members[0]);
+        Assert.Equal("+", op.Op);
+        Assert.Equal("func(int)->int", op.ReturnType);
     }
 
     [Fact]

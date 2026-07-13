@@ -153,7 +153,7 @@ internal record MethodDecl(Modifiers Modifiers, Annotation[] Annotations, string
                   string Name, Param[] Params, bool IsEntry, bool Throws,
                   MethodBody Body, TextSpan Span) : ClassMember(Span);
 
-internal record OperatorDecl(string Op, Param[] Params, string? ReturnType, MethodBody Body, TextSpan Span) : ClassMember(Span);
+internal record OperatorDecl(Modifiers Modifiers, string Op, Param[] Params, string? ReturnType, MethodBody Body, TextSpan Span) : ClassMember(Span);
 
 #endregion
 
