@@ -83,6 +83,7 @@ internal abstract record IrType
 
     public virtual bool IsNumeric => false;
     public virtual bool IsFloat   => false;
+    public virtual bool IsChar    => false;
     public virtual bool IsString  => false;
     public virtual bool IsVoid    => false;
 
@@ -96,7 +97,7 @@ internal abstract record IrType
     public static readonly IrPrimType Float  = new("float");
     public static readonly IrPrimType Double = new("double");
     public static readonly IrPrimType SizeT  = new("usize");
-    public static readonly IrClassRef String = new("String");
+    public static readonly IrClassRef String = new(BuiltinTypes.String);
 }
 
 internal record IrVoidType : IrType
@@ -115,6 +116,7 @@ internal record IrPrimType(string CName) : IrType
     private readonly string _cType = PrimTypes.ToC(CName);
     private readonly bool _isNum = PrimTypes.IsIntCanon(CName);
     private readonly bool _isFloat = PrimTypes.IsFloat(CName);
+    private readonly bool _isChar = CName == "char";
 
     public override string ToCType()
     {
@@ -124,6 +126,7 @@ internal record IrPrimType(string CName) : IrType
     public override string MangledName => CName;
     public override bool IsNumeric => _isNum;
     public override bool IsFloat   => _isFloat;
+    public override bool IsChar    => _isChar;
 }
 
 internal record IrClassRef(string ClassName) : IrType
@@ -134,7 +137,10 @@ internal record IrClassRef(string ClassName) : IrType
         return Cache.GetOrAdd(className, name => new IrClassRef(name));
     }
 
-    private readonly bool _isString = ClassName is "String" or "gata_String";
+    // No SymbolTable is threaded through IrType's static singletons/cache, so this
+    // still names BuiltinTypes.String directly instead of resolving a binding - the
+    // constant itself is shared with everywhere else that references the same slot.
+    private readonly bool _isString = ClassName == BuiltinTypes.String || ClassName == $"gata_{BuiltinTypes.String}";
     public override string ToCType()
     {
         return $"{Mangler.Class(ClassName)}*";
@@ -346,13 +352,13 @@ internal record IrUnionConstruct(IrUnionType T, int VariantIndex, List<IrExpr> A
 /// </summary>
 internal record IrUnionField(IrExpr Union, int VariantIndex, string Field, IrType FieldType) : IrExpr(FieldType);
 
-internal record IrBinOp(string Op, IrExpr Left, IrExpr Right, IrType T) : IrExpr(T);
+internal record IrBinOp(BinOp Op, IrExpr Left, IrExpr Right, IrType T) : IrExpr(T);
 
 internal record IrTernary(IrExpr Cond, IrExpr Then, IrExpr Else, IrType T) : IrExpr(T);
 
-internal record IrUnaryOp(string Op, IrExpr Operand, IrType T) : IrExpr(T);
+internal record IrUnaryOp(UnOp Op, IrExpr Operand, IrType T) : IrExpr(T);
 
-internal record IrPostfix(string Op, IrExpr Operand) : IrExpr(Operand.Type);
+internal record IrPostfix(PostfixOp Op, IrExpr Operand) : IrExpr(Operand.Type);
 
 internal record IrCast(IrType To, IrExpr Value) : IrExpr(To);
 
@@ -389,7 +395,7 @@ internal record IrRaw(string Code) : IrStmt;
 
 internal record IrDeclVar(string Name, IrType Type, IrExpr? Init) : IrStmt;
 
-internal record IrAssign(IrExpr Target, string Op, IrExpr Value) : IrStmt;
+internal record IrAssign(IrExpr Target, AssignOp Op, IrExpr Value) : IrStmt;
 
 internal record IrExprStmt(IrExpr Expr) : IrStmt;
 
@@ -403,7 +409,7 @@ internal record IrIf(IrExpr Cond, IrBlock Then, IrBlock? Else) : IrStmt;
 
 internal record IrWhile(IrExpr Cond, IrBlock Body) : IrStmt;
 
-internal record IrFor(IrStmt? Init, IrExpr? Cond, IrExpr? Step, IrBlock Body) : IrStmt;
+internal record IrFor(IrStmt? Init, IrExpr? Cond, IrStmt? Step, IrBlock Body) : IrStmt;
 
 internal record IrForIn(string Var, IrType ElemType, string LenCName, string GetCName,
                IrExpr Collection, IrBlock Body, int ArraySize = -1) : IrStmt;
@@ -476,6 +482,13 @@ internal record IrField(string Name, IrType Type, IrExpr? Init);
 
 internal record RawFieldBlock(string Kernel, string User);
 
+/// <summary>
+/// An operator overload defined on a class. Body is null for native operators;
+/// NativeKernel/NativeUser carry the C text instead. IsStatic is true only for the one parameter
+/// form of 'as' (a static factory converting its parameter to self, eg. String's 'operator String
+/// func as(char c)') - every other operator, including zero-parameter 'as', is an instance
+/// operator over self.
+/// </summary>
 internal record IrOperator(
     string Op,
     string CName,
@@ -486,7 +499,8 @@ internal record IrOperator(
     Visibility Vis,
     IrBlock? Body,
     string? NativeKernel,
-    string? NativeUser
+    string? NativeUser,
+    bool IsStatic = false
 );
 
 /// <summary>
@@ -518,7 +532,7 @@ internal record IrThread(string Name, string Mode, string FullName, IrFunction? 
 #region Module
 
 // Where a native block lands in the output. Types (default) -> the type section,
-// alongside structs. Preamble -> before #include "gata_shared.h". Boot -> after all functions.
+// alongside structs. Preamble -> before #include "shared.h". Boot -> after all functions.
 internal enum NativeSection { Types, Preamble, Boot }
 
 internal record IrNativeBlock(string KernelC, string UserC, Visibility Vis,

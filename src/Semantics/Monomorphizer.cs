@@ -1,22 +1,18 @@
 namespace Appa;
 
-// Pre-resolution pass that stamps out concrete class bodies for each generic
-// instantiation used in the source. A `class List[T] { ... }` is a template;
-// this pass produces List_int, List_String, etc. from the recorded GenericUses.
-// Only used instantiations are emitted; uninstantiated templates are dropped.
 /// <summary>
 /// Rewrites generic class templates into concrete instantiated classes before symbol collection
 /// and type resolution run.
 /// </summary>
-sealed class Monomorphizer(DiagnosticBag diag)
+internal sealed class Monomorphizer(DiagnosticBag diag)
 {
-    sealed record Template(ClassDecl Decl, string[] Params, string BaseName);
+    private sealed record Template(ClassDecl Decl, string[] Params, string BaseName);
 
     internal sealed class SubstitutionContext(Dictionary<string, string> g, Dictionary<string, string>? c)
     {
         public readonly Dictionary<string, string> GataMap = g;
         public readonly Dictionary<string, string> CMap = c ?? [];
-        public readonly string[] Params = g.Keys.ToArray();
+        public readonly string[] Params = [.. g.Keys];
 
         /// <summary>
         /// Substitutes type parameters in a string, replacing whole words that match type parameters with
@@ -233,7 +229,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
         }
     }
 
-    static string BaseNameOf(ClassDecl cd)
+    private static string BaseNameOf(ClassDecl cd)
     {
         string suffix = "_" + string.Join("_", cd.GenericParams);
         return cd.Name.EndsWith(suffix) ? cd.Name[..^suffix.Length] : cd.Name;
@@ -243,7 +239,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
     /// Clones a generic class template with concrete type arguments, substituting type parameters
     /// throughout signatures, native fields, and statement bodies.
     /// </summary>
-    (ClassDecl Concrete, Dictionary<string, string> Binds) Instantiate(
+    private (ClassDecl Concrete, Dictionary<string, string> Binds) Instantiate(
         Template tmpl, string[] args, string mangled)
     {
         var gataMap = new Dictionary<string, string>(tmpl.Params.Length);
@@ -272,7 +268,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
         return (concrete, gataMap);
     }
 
-    ClassMember SubMember(ClassMember m, SubstitutionContext ctx)
+    private static ClassMember SubMember(ClassMember m, SubstitutionContext ctx)
     {
         ClassMember r = m switch
         {
@@ -285,7 +281,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
         return r with { Span = m.Span };
     }
 
-    static FieldDecl SubFieldDecl(FieldDecl fd, SubstitutionContext ctx)
+    private static FieldDecl SubFieldDecl(FieldDecl fd, SubstitutionContext ctx)
     {
         var newType = ctx.SubType(fd.Type);
         var newInit = fd.Init is null ? null : SubExpr(fd.Init, ctx);
@@ -294,7 +290,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
         return new FieldDecl(fd.Modifiers, newType, fd.Name, fd.Span, newInit);
     }
 
-    static MethodDecl SubMethodDecl(MethodDecl md, SubstitutionContext ctx)
+    private static MethodDecl SubMethodDecl(MethodDecl md, SubstitutionContext ctx)
     {
         var newRet = ctx.SubType(md.ReturnType);
         var newParams = SubParams(md.Params, ctx);
@@ -304,14 +300,14 @@ sealed class Monomorphizer(DiagnosticBag diag)
         return new MethodDecl(md.Modifiers, md.Annotations, newRet, md.Name, newParams, md.IsEntry, md.Throws, newBody, md.Span);
     }
 
-    static OperatorDecl SubOperatorDecl(OperatorDecl od, SubstitutionContext ctx)
+    private static OperatorDecl SubOperatorDecl(OperatorDecl od, SubstitutionContext ctx)
     {
         var newParams = SubParams(od.Params, ctx);
         var newRet = ctx.SubType(od.ReturnType);
         var newBody = SubBody(od.Body, ctx);
         if (ReferenceEquals(newParams, od.Params) && ReferenceEquals(newRet, od.ReturnType) && ReferenceEquals(newBody, od.Body))
             return od;
-        return new OperatorDecl(od.Op, newParams, newRet, newBody, od.Span);
+        return new OperatorDecl(od.Modifiers, od.Op, newParams, newRet, newBody, od.Span);
     }
 
     internal static Param[] SubParams(Param[] ps, Dictionary<string, string> g)
@@ -347,14 +343,17 @@ sealed class Monomorphizer(DiagnosticBag diag)
         return SubBody(b, ctx);
     }
 
-    internal static MethodBody SubBody(MethodBody b, SubstitutionContext ctx) => b switch
+    internal static MethodBody SubBody(MethodBody b, SubstitutionContext ctx)
     {
-        NativeMethodBody nmb => new NativeMethodBody(SubNative(nmb.Native, ctx)),
-        BlockBody bb => new BlockBody(SubBlock(bb.Block, ctx)),
-        _ => b
-    };
+        return b switch
+        {
+            NativeMethodBody nmb => new NativeMethodBody(SubNative(nmb.Native, ctx)),
+            BlockBody bb => new BlockBody(SubBlock(bb.Block, ctx)),
+            _ => b
+        };
+    }
 
-    static NativeBody SubNative(NativeBody nb, SubstitutionContext ctx)
+    private static NativeBody SubNative(NativeBody nb, SubstitutionContext ctx)
     {
         var newKernel = ctx.SubWords(nb.KernelC, true);
         var newUser = ctx.SubWords(nb.UserC, true);
@@ -377,12 +376,16 @@ sealed class Monomorphizer(DiagnosticBag diag)
     {
         if (t.EndsWith('*')) return t;
         if (PrimTypes.IsPrim(t)) return PrimTypes.ToC(t);
-        if (t == "String") return $"{Mangler.Class("String")}*";
-        if (t is "Process" or "Thread") return "void*";
+        // Monomorphization runs before symbol collection (Pipeline.cs), so no
+        // SymbolTable/@builtin binding exists yet to resolve against here - these
+        // three names are sourced from the same BuiltinTypes constants everywhere
+        // else uses, instead of being independently re-typed as literals.
+        if (t == BuiltinTypes.String) return $"{Mangler.Class(BuiltinTypes.String)}*";
+        if (t is BuiltinTypes.Process or BuiltinTypes.Thread) return "void*";
         return $"{Mangler.Class(t)}*";
     }
 
-    static Block SubBlock(Block b, SubstitutionContext ctx)
+    private static Block SubBlock(Block b, SubstitutionContext ctx)
     {
         Stmt[]? newStmts = null;
         for (int i = 0; i < b.Stmts.Length; i++)
@@ -403,7 +406,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
         return new Block(newStmts, b.Span);
     }
 
-    static Stmt SubStmt(Stmt s, SubstitutionContext ctx)
+    private static Stmt SubStmt(Stmt s, SubstitutionContext ctx)
     {
         switch (s)
         {
@@ -449,7 +452,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
             case ForStmt fs:
                 var newFInit = fs.Init is null ? null : SubStmt(fs.Init, ctx);
                 var newFCond = fs.Cond is null ? null : SubExpr(fs.Cond, ctx);
-                var newFStep = fs.Step is null ? null : SubExpr(fs.Step, ctx);
+                var newFStep = fs.Step is null ? null : SubStmt(fs.Step, ctx);
                 var newFBody = SubBlock(fs.Body, ctx);
                 if (ReferenceEquals(newFInit, fs.Init) && ReferenceEquals(newFCond, fs.Cond) &&
                     ReferenceEquals(newFStep, fs.Step) && ReferenceEquals(newFBody, fs.Body))
@@ -571,7 +574,7 @@ sealed class Monomorphizer(DiagnosticBag diag)
         }
     }
 
-    static Expr SubExpr(Expr e, SubstitutionContext ctx)
+    private static Expr SubExpr(Expr e, SubstitutionContext ctx)
     {
         switch (e)
         {
@@ -774,21 +777,24 @@ sealed class Monomorphizer(DiagnosticBag diag)
         return true;
     }
 
-    static bool Bind(string param, string name, Dictionary<string, string> binds)
+    private static bool Bind(string param, string name, Dictionary<string, string> binds)
     {
         if (binds.TryGetValue(param, out var prev)) return prev == name;
         binds[param] = name;
         return true;
     }
 
-    internal static string GataNameOf(IrType t) => t switch
+    internal static string GataNameOf(IrType t)
     {
-        IrPrimType p => p.CName,
-        IrClassRef c => c.ClassName,
-        IrPtrType pt => GataNameOf(pt.Inner) + "*",
-        IrVoidType => "void",
-        _ => t.ToCType()
-    };
+        return t switch
+        {
+            IrPrimType p => p.CName,
+            IrClassRef c => c.ClassName,
+            IrPtrType pt => GataNameOf(pt.Inner) + "*",
+            IrVoidType => "void",
+            _ => t.ToCType()
+        };
+    }
 
     /// <summary>
     /// Reduces a type name to a valid C-identifier fragment for use in mangled generic names. Pointer

@@ -13,7 +13,7 @@ internal static class SingleFileCompile
     /// </summary>
     public static List<Token> Tokenize(string src) => new Lexer(src).Tokenize();
 
-    public static Appa.Program Parse(string src) => new Parser(Tokenize(src)).ParseProgram();
+    public static Program Parse(string src) => new Parser(Tokenize(src)).ParseProgram();
 
     /// <summary>
     /// Runs the full semantic pipeline over a single source string with no imports, skipping
@@ -26,12 +26,12 @@ internal static class SingleFileCompile
         sources.Add(path, src);
         var diag = new DiagnosticBag(sources);
 
-        Appa.Program? prog = null;
+        Program? prog = null;
         try { prog = Parse(src); }
-        catch (ParseException ex) { diag.Error(Codes.File, path, ex.Span, ex.Message); }
+        catch (ParseException ex) { diag.Error(ex.Code, path, ex.Span, ex.Message, ex.Hints); }
         if (prog == null) return (diag, null);
 
-        var programs = new List<(string path, Appa.Program prog)> { (path, prog) };
+        var programs = new List<(string path, Program prog)> { (path, prog) };
         var visible = new Dictionary<string, HashSet<string>> { [path] = [path] };
         var (module, _, _) = Pipeline.BuildModule(programs, visible, Mode.Debug, diag);
         return (diag, module);
@@ -41,6 +41,6 @@ internal static class SingleFileCompile
     {
         var (diag, module) = Check(src, path);
         if (diag.HasErrors || module == null) return [];
-        return Layout.Compose(new Emitter(module, diag).Build());
+        return Layout.Compose(new Emitter(module, diag).Build(), module.Symbols);
     }
 }

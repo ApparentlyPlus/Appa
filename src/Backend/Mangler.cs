@@ -6,28 +6,39 @@ namespace Appa;
 /// Symbol.CName assigned via this class once declarations are collected, so a definition and its
 /// callers can never disagree on a name.
 /// </summary>
-static class Mangler
+internal static class Mangler
 {
     public const string KernelEntry = "gata_kernelspace_main";
 
     // Step 7 dense naming. When populated by the Densifier after reachability, a
     // class's readable C name collapses to a short machine token. Empty during
     // resolution. Reset per build.
-    static Dictionary<string, string> _dense = [];
+    private static Dictionary<string, string> _dense = [];
 
     // Every generic instantiation the Monomorphizer stamps is recorded here so
     // diagnostics can show the user-written form instead of the mangled name.
     // Reset per build; populated as each instantiation is processed.
-    static readonly Dictionary<string, (string Base, List<string> Args)> _genericInfo = [];
+    private static readonly Dictionary<string, (string Base, List<string> Args)> _genericInfo = [];
 
-    public static void SetDense(Dictionary<string, string> map) => _dense = map;
+    public static void SetDense(Dictionary<string, string> map)
+    {
+        _dense = map;
+    }
 
-    public static void ResetDense() => _dense = [];
+    public static void ResetDense()
+    {
+        _dense = [];
+    }
 
-    public static void ResetGenericDisplay() => _genericInfo.Clear();
+    public static void ResetGenericDisplay()
+    {
+        _genericInfo.Clear();
+    }
 
-    public static void RegisterGenericInstance(string mangled, string baseName, List<string> args) =>
+    public static void RegisterGenericInstance(string mangled, string baseName, List<string> args)
+    {
         _genericInfo[mangled] = (baseName, args);
+    }
 
     public static string DisplayName(string name)
     {
@@ -58,24 +69,50 @@ static class Mangler
         }
     }
 
-    public static string Class(string name) => _dense.GetValueOrDefault(name, $"gata_{name}");
+    public static string Class(string name)
+    {
+        return _dense.GetValueOrDefault(name, $"gata_{name}");
+    }
 
-    public static string Allocator(string cls) => _dense.TryGetValue(cls, out var d) ? d + "_n" : $"new_{cls}";
+    public static string Allocator(string cls)
+    {
+        return _dense.TryGetValue(cls, out var d) ? d + "_n" : $"new_{cls}";
+    }
 
-    public static string Dtor(string cls) => _dense.TryGetValue(cls, out var d) ? d + "_d" : $"gata_{cls}__dtor";
+    public static string Dtor(string cls)
+    {
+        return _dense.TryGetValue(cls, out var d) ? d + "_d" : $"gata_{cls}__dtor";
+    }
 
-    public static string ThreadEntry(string full) => $"gata_{full}_main";
+    public static string ThreadEntry(string full)
+    {
+        return $"gata_{full}_main";
+    }
 
-    public static string Enum(string name) => $"gata_{name}";
+    public static string Enum(string name)
+    {
+        return $"gata_{name}";
+    }
 
-    public static string EnumMember(string enumName, string member) => $"gata_{enumName}_{member}";
+    public static string EnumMember(string enumName, string member)
+    {
+        return $"gata_{enumName}_{member}";
+    }
 
-    public static string Union(string name) => $"gata_{name}";
+    public static string Union(string name)
+    {
+        return $"gata_{name}";
+    }
 
-    public static string UnionTag(string unionName, string variant) => $"gata_{unionName}_{variant}";
+    public static string UnionTag(string unionName, string variant)
+    {
+        return $"gata_{unionName}_{variant}";
+    }
 
-    public static string Method(string owner, string name, IReadOnlyList<Param> ps, bool overloaded) =>
-        $"gata_{owner}_{name}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
+    public static string Method(string owner, string name, IReadOnlyList<Param> ps, bool overloaded)
+    {
+        return $"gata_{owner}_{name}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
+    }
 
     /// <summary>
     /// The C function name for a free function. Entry functions use the kernel entry constant; extern
@@ -93,8 +130,10 @@ static class Mangler
     /// The C function name for a file-local private free function, prefixed by a stable per-file token
     /// so two files may reuse the same name without clashing.
     /// </summary>
-    public static string PrivateFreeFunc(string fileToken, string name, IReadOnlyList<Param> ps, bool overloaded) =>
-        $"gata_f{fileToken}_{name}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
+    public static string PrivateFreeFunc(string fileToken, string name, IReadOnlyList<Param> ps, bool overloaded)
+    {
+        return $"gata_f{fileToken}_{name}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
+    }
 
     /// <summary>
     /// Returns a stable 8-hex C-identifier fragment derived from the declaring file path via a 32-bit
@@ -107,34 +146,54 @@ static class Mangler
         return h.ToString("x8");
     }
 
-    public static string Operator(string owner, string op) => $"gata_{owner}_{OpSuffix(op)}";
-
-    public static string OpSuffix(string op) => op switch
-    {
-        "+" => "add",
-        "-" => "sub",
-        "*" => "mul",
-        "/" => "div",
-        "==" => "eq",
-        "!=" => "neq",
-        "<" => "lt",
-        ">" => "gt",
-        "<=" => "lte",
-        ">=" => "gte",
-        "&" => "band",
-        "|" => "bor",
-        "^" => "bxor",
-        "<<" => "shl",
-        ">>" => "shr",
-        "[]" => "index_get",
-        "[]=" => "index_set",
-        _ => "op"
-    };
-
     /// <summary>
-    /// The overload suffix that distinguishes parameter-type combinations, encoding each parameter's
-    /// mangled type name joined by underscores.
+    /// The C operator function name for an operator overload on the given class. 'overloaded' appends
+    /// a disambiguating suffix - only 'as' can have more than one overload per class today. A
+    /// zero-parameter 'as' has no parameter to distinguish overloads by, so it's suffixed by its
+    /// return type (the cast target); a one-parameter 'as' (the static factory form) is suffixed by
+    /// its parameter type instead, the same way every other parameterized operator or method overload
+    /// already is.
     /// </summary>
+    public static string Operator(string owner, string op, IReadOnlyList<Param> ps, string returnType, bool overloaded)
+    {
+        string bare = $"gata_{owner}_{OpSuffix(op)}";
+        if (!overloaded) return bare;
+
+        // Note here: A zero param overload is the unary form of a symbol that also has a binary form. 
+        // "unary" keeps it distinct from the binary overload's param type suffix.
+        string suffix = ps.Count > 0 ? OverloadSuffix(ps) : "unary";
+        return $"{bare}_{suffix}";
+    }
+
+    public static string OpSuffix(string op)
+    {
+        return op switch
+        {
+            "+" => "add",
+            "-" => "sub",
+            "*" => "mul",
+            "/" => "div",
+            "==" => "eq",
+            "!=" => "neq",
+            "<" => "lt",
+            ">" => "gt",
+            "<=" => "lte",
+            ">=" => "gte",
+            "&" => "band",
+            "|" => "bor",
+            "^" => "bxor",
+            "<<" => "shl",
+            ">>" => "shr",
+            "[]" => "index_get",
+            "[]=" => "index_set",
+            "!" => "not",
+            "~" => "bnot",
+            "++" => "inc",
+            "--" => "dec",
+            _ => "op"
+        };
+    }
+
     public static string OverloadSuffix(IReadOnlyList<Param> ps)
     {
         if (ps.Count == 0) return "void";
@@ -155,7 +214,7 @@ static class Mangler
     /// separating underscore (collapsed to prevent runs); pointer stars become _p markers so distinct
     /// pointer types never collapse to the same suffix.
     /// </summary>
-    static string MangleTypeName(string t)
+    internal static string MangleTypeName(string t)
     {
         ReadOnlySpan<char> span = t.AsSpan().Trim();
         if (span.IsEmpty) return "x";

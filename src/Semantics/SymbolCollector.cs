@@ -4,25 +4,26 @@ namespace Appa;
 
 // Result of declaration collection: the populated SymbolTable and the auxiliary
 // set the resolver needs.
-record CollectionResult(SymbolTable Sym, HashSet<string> HasInit, HashSet<string> PreDefinedStructs,
+internal record CollectionResult(SymbolTable Sym, HashSet<string> HasInit, HashSet<string> PreDefinedStructs,
                                                     HashSet<string> OpaqueFieldClasses, DiagnosticBag Diag);
 
 // Pass 1 - declaration collection. Populates the SymbolTable with classes, fields,
 // methods, operators, free functions, throws registrations, and @intrinsic bindings.
-sealed class SymbolCollector(DiagnosticBag diag)
+internal sealed class SymbolCollector(DiagnosticBag diag)
 {
-    readonly SymbolTable _sym = new();
-    readonly HashSet<string> _hasInit = [];
-    readonly HashSet<string> _declaredClasses = [];
-    readonly Dictionary<string, HashSet<string>> _fldNames = [];
-    readonly Dictionary<string, HashSet<string>> _mthNames = [];
-    readonly Dictionary<string, HashSet<string>> _mthSigs = [];
-    readonly HashSet<string> _funcs = [];
-    readonly HashSet<string> _fnSigs = [];
-    readonly HashSet<(string File, string Sig)>  _privFnSigs  = [];
-    readonly HashSet<string> _extFuncs = [];
-    readonly HashSet<string> _preStructs = [];
-    readonly HashSet<string> _opaqueCls = [];
+    private readonly SymbolTable _sym = new();
+    private readonly HashSet<string> _hasInit = [];
+    private readonly HashSet<string> _declaredClasses = [];
+    private readonly Dictionary<string, HashSet<string>> _fldNames = [];
+    private readonly Dictionary<string, HashSet<string>> _mthNames = [];
+    private readonly Dictionary<string, HashSet<string>> _mthSigs = [];
+    private readonly Dictionary<string, HashSet<string>> _opSigs = [];
+    private readonly HashSet<string> _funcs = [];
+    private readonly HashSet<string> _fnSigs = [];
+    private readonly HashSet<(string File, string Sig)>  _privFnSigs  = [];
+    private readonly HashSet<string> _extFuncs = [];
+    private readonly HashSet<string> _preStructs = [];
+    private readonly HashSet<string> _opaqueCls = [];
 
     public CollectionResult Collect(List<(string path, Program prog)> programs)
     {
@@ -36,7 +37,13 @@ sealed class SymbolCollector(DiagnosticBag diag)
         return new CollectionResult(_sym, _hasInit, _preStructs, _opaqueCls, diag);
     }
 
-    void BindIntrinsics(Annotation[]? anns, string cName, string file, TextSpan span, bool allowKeep = false)
+    /// <summary>
+    /// Bind any @intrinsic(role) annotations to the C name the symbol is emitted under. Validates the
+    /// role and rejects double-binding. @builtin(name) is bound the same way when allowBuiltin is set
+    /// (classes and native types only).
+    /// </summary>
+    private void BindIntrinsics(Annotation[]? anns, string cName, string file, TextSpan span,
+        bool allowKeep = false, bool allowBuiltin = false)
     {
         if (anns == null) return;
         foreach (var a in anns)
@@ -45,6 +52,21 @@ sealed class SymbolCollector(DiagnosticBag diag)
             {
                 if (!allowKeep)
                     diag.Error(Codes.WrongAnnotationKind, file, span, "'@keep' has no effect here; it only matters on a free function or a class");
+                continue;
+            }
+            if (a is BuiltinAnnotation ba)
+            {
+                if (!allowBuiltin)
+                {
+                    diag.Error(Codes.WrongAnnotationKind, file, span, "'@builtin' has no effect here; it only matters on a class or native type");
+                    continue;
+                }
+                if (!BuiltinTypes.All.Contains(ba.Name))
+                    diag.Error(Codes.UnknownIntrinsic, file, span, $"unknown @builtin type '{ba.Name}'");
+                else if (_sym.Builtins.TryGetValue(ba.Name, out var prevB) && prevB != cName)
+                    diag.Error(Codes.DuplicateIntrinsic, file, span, $"@builtin({ba.Name}) is already bound to '{prevB}'");
+                else
+                    _sym.Builtins[ba.Name] = cName;
                 continue;
             }
             if (a is not IntrinsicAnnotation ia)
@@ -61,7 +83,7 @@ sealed class SymbolCollector(DiagnosticBag diag)
         }
     }
 
-    void P1Top(TopLevel item, string file)
+    private void P1Top(TopLevel item, string file)
     {
         switch (item)
         {
@@ -101,7 +123,7 @@ sealed class SymbolCollector(DiagnosticBag diag)
         }
     }
 
-    void P1Class(ClassDecl cd, string file)
+    private void P1Class(ClassDecl cd, string file)
     {
         // Throw an error if the class name is already declared, but still register it so the resolver can find it.
         if (!_declaredClasses.Add(cd.Name))
@@ -111,9 +133,14 @@ sealed class SymbolCollector(DiagnosticBag diag)
         _sym.RegisterClass(cd.Name, file);
         if (cd.IsModule) _sym.Modules.Add(cd.Name);
 
+        // Bind any @builtin(name) annotation to this class's readable Gata name - the
+        // resolver compares against this name throughout, not the (not-yet-assigned) C name.
+        BindIntrinsics(cd.Annotations, cd.Name, file, cd.Span, allowBuiltin: true);
+
         var fieldNames = _fldNames.TryGetValue(cd.Name, out var fs)  ? fs : (_fldNames[cd.Name]  = []);
         var methodNames = _mthNames.TryGetValue(cd.Name, out var ms) ? ms : (_mthNames[cd.Name] = []);
         var methodSigs = _mthSigs.TryGetValue(cd.Name, out var ss)  ? ss : (_mthSigs[cd.Name]  = []);
+        var operatorSigs = _opSigs.TryGetValue(cd.Name, out var os) ? os : (_opSigs[cd.Name] = []);
 
         foreach (var m in cd.Members)
         {
@@ -132,11 +159,15 @@ sealed class SymbolCollector(DiagnosticBag diag)
                     if (!fieldNames.Add(fd.Name) || methodNames.Contains(fd.Name))
                         diag.Error(Codes.DuplicateName, file, fd.Span,
                             $"'{Mangler.DisplayName(cd.Name)}' already declares a member '{fd.Name}'");
-                    _sym.RegisterField(cd.Name, fd.Name, fd.Type ?? "");
+
+                    // A typeless field infers from its literal initializer (TypeResolver emits
+                    // CannotInfer for non literal ones. "int" here just keeps later lookups sane).
+                    _sym.RegisterField(cd.Name, fd.Name,
+                        fd.Type ?? TypeResolver.InferFieldTypeSpec(fd.Init) ?? "int");
 
                     // Private by default. A member needs an explicit 'public' to be callable
                     // from outside its declaring class or module.
-                    if (Array.IndexOf(fd.Modifiers, "public") < 0) _sym.PrivateMembers.Add(new(cd.Name, fd.Name));
+                    if (!fd.Modifiers.HasFlag(Modifiers.Public)) _sym.PrivateMembers.Add(new(cd.Name, fd.Name));
                     break;
                 case MethodDecl md:
                     string mSigKey = md.Name + "/" + Mangler.OverloadSuffix(md.Params);
@@ -149,19 +180,19 @@ sealed class SymbolCollector(DiagnosticBag diag)
                     if (!methodSigs.Add(mSigKey))
                     {
                         diag.Error(Codes.DuplicateName, file, md.Span,
-                            $"'{cd.Name}' already declares '{md.Name}' with the same parameter types");
+                            $"'{Mangler.DisplayName(cd.Name)}' already declares '{md.Name}' with the same parameter types");
                         break;
                     }
 
                     // Register the method in the symbol table, and if it's private, add it to the private members set.
                     methodNames.Add(md.Name);
                     var sig = new MethodSig(md.ReturnType ?? "void", [.. md.Params],
-                        Array.IndexOf(md.Modifiers, "static") >= 0 || cd.IsModule, md.Throws, md.IsEntry, [.. md.Annotations]);
+                        md.Modifiers.HasFlag(Modifiers.Static) || cd.IsModule, md.Throws, md.IsEntry, [.. md.Annotations]);
 
                     _sym.RegisterMethod(cd.Name, md.Name, sig);
 
                     // Private by default. A member needs an explicit 'public' to be callable from outside its declaring class or module.
-                    if (Array.IndexOf(md.Modifiers, "public") < 0) _sym.PrivateMembers.Add(new(cd.Name, md.Name));
+                    if (!md.Modifiers.HasFlag(Modifiers.Public)) _sym.PrivateMembers.Add(new(cd.Name, md.Name));
 
                     // Bind any @intrinsic annotations to the C name the method is emitted under.
                     BindIntrinsics(md.Annotations, Mangler.Method(cd.Name, md.Name, md.Params, overloaded: false), file, md.Span);
@@ -173,27 +204,56 @@ sealed class SymbolCollector(DiagnosticBag diag)
                     if (md.Throws) _sym.RegisterThrows(md.ReturnType ?? "int");
                     break;
                 case OperatorDecl od:
-                    // Register the operator in the symbol table, using the operator name as the return type if it's not specified, 
+                {
+                    // Author's Note: 'as' has exactly one shape: a static factory on the class being converted
+                    // TO, converting its one parameter to self. Its return type always defaults
+                    // to the owner class like every other operator's does (TypeResolver rejects
+                    // an explicit mismatch), and its overloads are distinguished by parameter
+                    // type - same rule as every other operator except '[]='/'[]=', just spelled
+                    // out here since 'as' is the only one with more than one legal overload.
+                    string retType = od.ReturnType ?? (od.Op == "[]=" || od.Op is "++" or "--" ? "void"
+                        : od.Op is "==" or "!=" or "<" or ">" or "<=" or ">=" or "!" ? "bool"
+                        : cd.Name);
+
+                    // The duplicate key includes arity so unary '-' (0 params) and binary '-'
+                    // (1 param) can coexist on one class without colliding.
+                    string opSigKey = od.Op == "as" && od.Params.Length == 1
+                        ? "as/param/" + od.Params[0].Type.Trim()
+                        : od.Op + "/" + od.Params.Length;
+                    if (!operatorSigs.Add(opSigKey))
+                    {
+                        diag.Error(Codes.DuplicateName, file, od.Span,
+                            od.Op == "as" && od.Params.Length == 1
+                                ? $"'{Mangler.DisplayName(cd.Name)}' already declares a conversion from '{Mangler.DisplayName(od.Params[0].Type.Trim())}'"
+                                : $"'{Mangler.DisplayName(cd.Name)}' already declares operator '{od.Op}'");
+                        break;
+                    }
+
+                    // Register the operator in the symbol table, using the operator name as the return type if it's not specified,
                     // and using "void" for assignment operators.
-                    _sym.RegisterOperator(cd.Name, od.Op,
-                        od.ReturnType ?? (od.Op == "[]=" ? "void" : cd.Name), [.. od.Params]);
+                    _sym.RegisterOperator(cd.Name, od.Op, retType, [.. od.Params]);
+
+                    // Private by default, same as every other member. Keyed as "operator <sym>"
+                    // - the space keeps it disjoint from any field/method identifier.
+                    if (!od.Modifiers.HasFlag(Modifiers.Public)) _sym.PrivateMembers.Add(new(cd.Name, $"operator {od.Op}"));
                     break;
+                }
             }
         }
     }
 
-    void P1Func(FuncDecl fd, string file)
+    private void P1Func(FuncDecl fd, string file)
     {
         // `static` only means anything on a class/module method; it's a category
         // error on a free function, not a redundant-but-harmless spelling.
-        if (Array.IndexOf(fd.Modifiers, "static") >= 0)
+        if (fd.Modifiers.HasFlag(Modifiers.Static))
             diag.Error(Codes.StaticOnFreeFunc, file, fd.Span,
                 $"'static' has no meaning on the free function '{fd.Name}' — it is never an instance member");
 
         if (fd.GenericParams.Length > 0) return;
 
         var sig = new MethodSig(fd.ReturnType ?? "void", [.. fd.Params], true, fd.Throws, fd.IsEntry, [.. fd.Annotations]);
-        if (Array.IndexOf(fd.Modifiers, "private") >= 0)
+        if (fd.Modifiers.HasFlag(Modifiers.Private))
         {
             if (!_privFnSigs.Add((file, fd.Name + "/" + Mangler.OverloadSuffix(fd.Params))))
             {
@@ -219,22 +279,22 @@ sealed class SymbolCollector(DiagnosticBag diag)
         if (fd.Throws) _sym.RegisterThrows(fd.ReturnType ?? "int");
     }
 
-    void P1NativeType(NativeTypeDecl nd, string file)
+    private void P1NativeType(NativeTypeDecl nd, string file)
     {
         if (!_declaredClasses.Add(nd.Name))
             diag.Error(Codes.DuplicateName, file, nd.Span, $"type '{nd.Name}' is already declared");
         _sym.RegisterClass(nd.Name, file);
         _preStructs.Add(nd.Name);
-        BindIntrinsics(nd.Annotations, Mangler.Class(nd.Name), file, nd.Span);
+        BindIntrinsics(nd.Annotations, Mangler.Class(nd.Name), file, nd.Span, allowBuiltin: true);
     }
 
-    void ScanNativeForStructs(string raw)
+    private void ScanNativeForStructs(string raw)
     {
         foreach (var name in NativeC.ScanStructs(raw))
             _preStructs.Add(name);
     }
 
-    void P1Extern(ExternFuncDecl ed, string file)
+    private void P1Extern(ExternFuncDecl ed, string file)
     {
         // Re-declaring the same extern across files is harmless; clashing with a
         // defined Gata function isn't.
