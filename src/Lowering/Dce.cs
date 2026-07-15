@@ -10,12 +10,24 @@ internal sealed class Dce(IrModule m) : IrWalker
 {
     private readonly record struct UnitKey(string Name, bool IsFunction);
 
-    private readonly Dictionary<string, UnitKey> _unitOf = new();
-    private readonly Dictionary<string, IrClass> _classes = new();
-    private readonly Dictionary<string, IrFunction> _funcs = new();
+    private readonly Dictionary<string, UnitKey> _unitOf = new(GetUnitOfCapacity(m));
+    private readonly Dictionary<string, IrClass> _classes = new(m.Classes.Count);
+    private readonly Dictionary<string, IrFunction> _funcs = new(m.FreeFunctions.Count);
     private readonly HashSet<UnitKey> _live = [];
     private readonly Queue<UnitKey> _work = new();
 
+    // Composite types actually referenced by reachable code, keyed by mangled name.
+    // ArrayTypes/FuncPtrTypes collected during resolution include entries from since-
+    // dropped functions. Only the live ones get their C typedef emitted.
+    private readonly HashSet<string> _liveComp = [];
+
+    private static int GetUnitOfCapacity(IrModule m)
+    {
+        int count = m.FreeFunctions.Count;
+        for (int i = 0; i < m.Classes.Count; i++)
+            count += m.Classes[i].Methods.Count + m.Classes[i].Operators.Count;
+        return count;
+    }
 
     private void Root(UnitKey unit) { if (_live.Add(unit)) _work.Enqueue(unit); }
     private void Ref(string cname) { if (_unitOf.TryGetValue(cname, out var u)) Root(u); }
@@ -53,8 +65,10 @@ internal sealed class Dce(IrModule m) : IrWalker
 
         return m with
         {
-            Classes = m.Classes.Where(c => _live.Contains(new UnitKey(c.Name, false))).ToList(),
-            FreeFunctions = m.FreeFunctions.Where(f => f.IsEntry || _live.Contains(new UnitKey(f.CName, true))).ToList(),
+            Classes = [.. m.Classes.Where(c => _live.Contains(new UnitKey(c.Name, false)))],
+            FreeFunctions = [.. m.FreeFunctions.Where(f => f.IsEntry || _live.Contains(new UnitKey(f.CName, true)))],
+            ArrayTypes = [.. m.ArrayTypes.Where(a => _liveComp.Contains(a.MangledName))],
+            FuncPtrTypes = [.. m.FuncPtrTypes.Where(f => _liveComp.Contains(f.MangledName))],
         };
     }
 
@@ -92,9 +106,13 @@ internal sealed class Dce(IrModule m) : IrWalker
         {
             case IrClassRef cr: Root(new UnitKey(cr.ClassName, false)); break;
             case IrPtrType p: MarkType(p.Inner); break;
-            case IrArrayType a: MarkType(a.Elem); break;
+            case IrArrayType a: _liveComp.Add(a.MangledName); MarkType(a.Elem); break;
             case IrResultType r: MarkType(r.Inner); break;
-            case IrFuncPtrType f: MarkType(f.Ret); foreach (var p2 in f.Params) MarkType(p2); break;
+            case IrFuncPtrType f:
+                _liveComp.Add(f.MangledName);
+                MarkType(f.Ret);
+                foreach (var p2 in f.Params) MarkType(p2);
+                break;
         }
     }
 
