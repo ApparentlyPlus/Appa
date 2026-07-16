@@ -382,11 +382,8 @@ internal sealed class Monomorphizer(DiagnosticBag diag)
 
     private static NativeBody SubNative(NativeBody nb, SubstitutionContext ctx)
     {
-        var newKernel = ctx.SubWords(nb.KernelC);
-        var newUser = ctx.SubWords(nb.UserC);
-        if (ReferenceEquals(newKernel, nb.KernelC) && ReferenceEquals(newUser, nb.UserC))
-            return nb;
-        return new NativeBody(newKernel, newUser);
+        var newC = ctx.SubWords(nb.C);
+        return ReferenceEquals(newC, nb.C) ? nb : new NativeBody(newC);
     }
 
     internal static TypeSpec? SubType(TypeSpec? t, Dictionary<string, TypeSpec> g)

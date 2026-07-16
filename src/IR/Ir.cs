@@ -353,7 +353,7 @@ internal abstract record IrStmt { public TextSpan Span { get; init; } = TextSpan
 
 internal record IrBlock(List<IrStmt> Stmts) : IrStmt;
 
-internal record IrNativeStmt(string KernelC, string UserC) : IrStmt;
+internal record IrNativeStmt(string C) : IrStmt;
 
 // Verbatim C produced by a lowering pass (Result branches, gotos/labels). Printed as-is.
 internal record IrRaw(string Code) : IrStmt;
@@ -422,10 +422,6 @@ internal enum Visibility { Shared, Kernel, User }
 
 internal record IrParam(string Name, IrType Type, bool IsRef = false);
 
-/// <summary>
-/// An IR function - either a free function or a class method. Body is null for native functions;
-/// NativeKernel/NativeUser carry the C text instead.
-/// </summary>
 internal record IrFunction(
     string Name,
     string CName,
@@ -438,21 +434,19 @@ internal record IrFunction(
     Visibility Vis,
     string? OwnerClass,
     IrBlock? Body,
-    string? NativeKernel,
-    string? NativeUser,
+    string? Native,
     List<Annotation> Annotations
 );
 
 internal record IrField(string Name, IrType Type, IrExpr? Init);
 
-internal record RawFieldBlock(string Kernel, string User);
+internal record RawFieldBlock(string C);
 
 /// <summary>
-/// An operator overload defined on a class. Body is null for native operators;
-/// NativeKernel/NativeUser carry the C text instead. IsStatic is true only for the one parameter
-/// form of 'as' (a static factory converting its parameter to self, eg. String's 'operator String
-/// func as(char c)') - every other operator, including zero-parameter 'as', is an instance
-/// operator over self.
+/// An operator overload defined on a class. Body is null for native operators; Native carries the
+/// C text instead. IsStatic is true only for the one parameter form of 'as' (a static factory
+/// converting its parameter to self, eg. String's 'operator String func as(char c)') - every other
+/// operator, including zero-parameter 'as', is an instance operator over self.
 /// </summary>
 internal record IrOperator(
     string Op,
@@ -463,8 +457,7 @@ internal record IrOperator(
     bool IsLib,
     Visibility Vis,
     IrBlock? Body,
-    string? NativeKernel,
-    string? NativeUser,
+    string? Native,
     bool IsStatic = false
 );
 
@@ -504,14 +497,13 @@ internal record IrThread(string Name, string FullName, IrFunction? EntryFunc);
 // alongside structs. Preamble -> before #include "shared.h". Boot -> after all functions.
 internal enum NativeSection { Types, Preamble, Boot }
 
-internal record IrNativeBlock(string KernelC, string UserC, Visibility Vis,
+internal record IrNativeBlock(string C, Visibility Vis,
                      NativeSection Section = NativeSection.Types);
 
 internal record IrNativeType(
     string Name,
     string CName,
-    string KernelC,
-    string UserC,
+    string C,
     Visibility Vis
 );
 
