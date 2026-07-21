@@ -459,6 +459,8 @@ internal record CastExpr(TypeSpec TargetType, Expr Value, TextSpan Span) : Expr(
 
 internal record CallExpr(Expr Callee, Expr[] Args, TextSpan Span) : Expr(Span);
 
+internal record CatchCallExpr(Expr Call, Block Handler, TextSpan Span) : Expr(Span);
+
 internal record MemberAccessExpr(Expr Object, string Member, TextSpan Span) : Expr(Span);
 
 internal record IndexExpr(Expr Object, Expr Index, TextSpan Span) : Expr(Span);
@@ -567,6 +569,14 @@ internal record UnsafeBlock(Stmt[] Stmts, TextSpan Span) : Stmt(Span);
 internal record DeferStmt(Stmt Action, TextSpan Span) : Stmt(Span);
 
 internal record ThrowStmt(TextSpan Span) : Stmt(Span);
+
+/// <summary>
+/// `assign expr;` - supplies the replacement value for the declaration a `catch` handler is
+/// attached to, then resumes execution after it. Legal only inside such a handler. Spelled with
+/// its own keyword instead of reusing `return` so it can never be misread as returning out of the
+/// enclosing function.
+/// </summary>
+internal record AssignValueStmt(Expr Value, TextSpan Span) : Stmt(Span);
 
 /// <summary>
 /// A debug statement. Raw is the raw string literal including quotes. Lowered to the environment's
