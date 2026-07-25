@@ -3,26 +3,22 @@ namespace Appa.Tests;
 using System.Diagnostics;
 
 /// <summary>
-/// End-to-end boot regression, ported from tests/boot/run.sh: build a full GatOS
-/// ISO from a comprehensive program and boot it headless in QEMU, asserting the
-/// kernel reaches its idle loop and the program's own markers print. Needs the
-/// GatOS toolchain + template that 'appa setup' installs; skips gracefully when
-/// that isn't present.
+/// End-to-end boot regression: builds a full GatOS ISO and boots it headless in QEMU, asserting the
+/// kernel reaches its idle loop and every section announced itself. Needs what 'appa setup'
+/// installs, and skips gracefully without it.
 /// </summary>
 [Collection("Boot")]
 public class BootTests(BootFixture fixture)
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(35);
 
+    #region Expectations
+
     /// <summary>
-    /// The trace markers Fixtures/Boot/main.g emits, one per section, in program order. A
-    /// missing marker names the exact construct that failed to run on the target.
-    ///
-    /// Kernel-realm markers only: a user-realm 'debug' is routed to COM3 by GatOS, a separate
-    /// serial channel from the kernel's COM2, and this harness captures only the latter. The
-    /// user thread reports through Console instead, and is checked in ExpectedOutput.
+    /// Kernel-realm trace markers, in program order. GatOS routes a kernel 'debug' to COM1
+    /// (drivers/serial.h), which QEMU multiplexes onto stdio.
     /// </summary>
-    private static readonly string[] ExpectedMarkers =
+    private static readonly string[] KernelMarkers =
     [
         "M:start",              // entry reached
         "M:arith",              // overload selection, int64 arithmetic, explicit narrowing
@@ -34,6 +30,9 @@ public class BootTests(BootFixture fixture)
         "M:generic-throws",     // a generic throws function's Result typedef
         "M:cross-file-generic", // a generic from another file over a class declared here
         "M:enum-union",         // cross-file enum and union, switch and match
+        "M:managed-union",      // reference-counted union payloads, nested and in a class field
+        "M:union-equality",     // generated structural equality, including through a payload's '=='
+        "M:generic-union",      // a union template stamped per instantiation, including a recursive one
         "M:aggregates",         // default([4]int) and nested unary operators
         "M:c-keywords",         // locals named struct/register/signed, and a ref parameter
         "M:private-mangling",   // two files' same-named private functions
@@ -42,10 +41,21 @@ public class BootTests(BootFixture fixture)
     ];
 
     /// <summary>
-    /// Exact output lines the program prints. Every value is derived instead of constant, so
-    /// each one pins a computation: 'neg=-5' is a nested unary minus, 'scaled=10' is the two
-    /// private Scale functions resolving to their own file's, 'crate=4' is the cross-file
-    /// generic, 'keywords=3' is a C-keyword local passed by ref across a file boundary.
+    /// User-realm trace markers. A user 'debug' is a syscall bypassing the TTY for COM3, which appa
+    /// points at artifacts/user-debug.log - checking that file is what proves the userspace
+    /// _env_dbg bind works, instead of inferring it from console output.
+    /// </summary>
+    private static readonly string[] UserMarkers =
+    [
+        "M:user-thread", // the spawned user thread's entry ran
+        "M:user-arc",    // a class from the other file, allocated in userspace
+        "M:user-done",   // ran to the end of the thread entry
+    ];
+
+    /// <summary>
+    /// Exact output lines. We compute every value dynamically, not from hardcoded constants, so each line proves real execution:
+    /// 'neg=-5' a nested unary minus, 'scaled=10' two private Scale functions, 'crate=4' the
+    /// cross-file generic, 'keywords=3' a C-keyword local passed by ref.
     /// </summary>
     private static readonly string[] ExpectedOutput =
     [
@@ -55,10 +65,23 @@ public class BootTests(BootFixture fixture)
         "grade=5 read=7 zeros=0 neg=-5 flip=9",
         "keywords=3 scaled=10 deref=42 crate=4",
         "recursed=20100 strchurn=3835",
+        // Managed unions. 'ulive'/'uchurnlive' are load-bearing: the live population once every
+        // owner is out of scope, so anything but 0 means a release didn't run. 'umade' against
+        // the weights pins the other direction - a double release changes a weight.
+        "uweights=22 umade=7 ulive=0 uchurn=400 uchurnlive=0",
+        // Structural equality. 125 is bits 1+4+8+16+32+64 - the two comparisons that must be
+        // false are exactly the bits left clear, so an equality answering true for everything
+        // reads 255. 'ueqlive=0' pins that the inline-built operands were released.
+        "ueq=125 ueqlive=0",
+        // Generic unions. 107 = 6 (Found) - 1 (Missing) + 2 (a counted payload's id) + 100
+        // (equality within one instantiation); the cross-instantiation comparison adds nothing.
+        // 'leaves=3' walks a recursive Tree[int] through a generic function inferring from it.
+        "gsum=107 leaves=3",
         "REGRESSION_OK",
-        "M:user-thread",
         "pi*2=6 load=3",
     ];
+
+    #endregion
 
     [Fact]
     public async Task ImageBoots()
@@ -72,68 +95,78 @@ public class BootTests(BootFixture fixture)
         string fixturesDir = Path.Combine(AppContext.BaseDirectory, "Fixtures");
         string appaDll = Path.Combine(AppContext.BaseDirectory, "Appa.dll");
 
-        string work = Directory.CreateTempSubdirectory("appa-boot-").FullName;
-        try
+        using var work = TempDir.Create("appa-boot-");
+        Directory.CreateDirectory(Path.Combine(work.Path, "src"));
+        foreach (var g in Directory.GetFiles(Path.Combine(fixturesDir, "Boot"), "*.g"))
+            File.Copy(g, Path.Combine(work.Path, "src", Path.GetFileName(g)));
+        File.Copy(Path.Combine(fixture.EnvsDir!, "env.GatOS.g"), Path.Combine(work.Path, "env.g"));
+        File.WriteAllText(Path.Combine(work.Path, "boot.gconf"), """
+            <appa>
+                <ProjectName>boot</ProjectName>
+                <TargetBackend>GatOS</TargetBackend>
+                <BuildMode>Debug</BuildMode>
+                <OutputType>Serial</OutputType>
+            </appa>
+            """);
+
+        // No --stdlib: this exercises the real, installed GatOS toolchain end to end, so it
+        // discovers libgata the same way a real 'appa build' does.
+        var psi = new ProcessStartInfo("dotnet",
+            $"\"{appaDll}\" build --run --headless --timeout={(int)Timeout.TotalSeconds}s")
         {
-            Directory.CreateDirectory(Path.Combine(work, "src"));
-            // Every .g in the fixture, not just main.g: the program spans two files so the
-            // boot regression covers the multi-file front end on the real target too.
-            foreach (var g in Directory.GetFiles(Path.Combine(fixturesDir, "Boot"), "*.g"))
-                File.Copy(g, Path.Combine(work, "src", Path.GetFileName(g)));
-            File.Copy(Path.Combine(fixture.EnvsDir!, "env.GatOS.g"), Path.Combine(work, "env.g"));
-            File.WriteAllText(Path.Combine(work, "boot.gconf"), """
-                <appa>
-                    <ProjectName>boot</ProjectName>
-                    <TargetBackend>GatOS</TargetBackend>
-                    <BuildMode>Debug</BuildMode>
-                    <OutputType>Serial</OutputType>
-                </appa>
-                """);
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = work.Path,
+        };
+        // Read both streams concurrently before waiting: draining one to completion first
+        // deadlocks if the process fills the other's OS pipe buffer.
+        var ct = TestContext.Current.CancellationToken;
+        using var proc = Process.Start(psi)!;
+        var outTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var errTask = proc.StandardError.ReadToEndAsync(ct);
+        using var cts = new CancellationTokenSource(Timeout + TimeSpan.FromSeconds(15));
+        try { await proc.WaitForExitAsync(cts.Token); }
+        catch (OperationCanceledException) { try { proc.Kill(entireProcessTree: true); } catch { } }
 
-            // No --stdlib: this test exercises the real, installed GatOS toolchain end
-            // to end, so it discovers libgata the same way a real 'appa build' does.
-            var psi = new ProcessStartInfo("dotnet",
-                $"\"{appaDll}\" build --run --headless --timeout={(int)Timeout.TotalSeconds}s")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                WorkingDirectory = work,
-            };
-            // Read both streams concurrently before waiting: reading one to completion
-            // first deadlocks if the process fills the other's OS pipe buffer, since it
-            // then blocks on that write while we block on this read.
-            var ct = TestContext.Current.CancellationToken;
-            using var proc = Process.Start(psi)!;
-            var outTask = proc.StandardOutput.ReadToEndAsync(ct);
-            var errTask = proc.StandardError.ReadToEndAsync(ct);
-            using var cts = new CancellationTokenSource(Timeout + TimeSpan.FromSeconds(15));
-            try { await proc.WaitForExitAsync(cts.Token); }
-            catch (OperationCanceledException) { try { proc.Kill(entireProcessTree: true); } catch { } }
+        string log = await outTask + await errTask;
+        string userLog = ReadIfPresent(Path.Combine(work.Path, "artifacts", "user-debug.log"));
 
-            string log = await outTask + await errTask;
+        Assert.Contains("Reached kernel idle loop", log);
 
-            // The kernel reached its idle loop, so the image booted and ran to completion.
-            Assert.Contains("Reached kernel idle loop", log);
+        // What separates "the ISO booted" from "every construct actually executed": a section
+        // that faults, is skipped, or is optimised away leaves its marker missing, and checking
+        // only the final answers wouldn't notice.
+        AssertMarkers(KernelMarkers, "[DEBUG] ", log, "COM1/stdio", log, userLog);
+        AssertMarkers(UserMarkers, "[USER DEBUG] ", userLog, "COM3/user-debug.log", log, userLog);
 
-            // Every section of the program announced itself. This is what separates "the ISO
-            // booted" from "every construct actually executed": a section that faults, is
-            // skipped, or is optimised away leaves its marker missing, and checking only the
-            // final answers wouldn't notice.
-            var missing = ExpectedMarkers.Where(m => !log.Contains($"[DEBUG] {m}")).ToList();
-            Assert.True(missing.Count == 0,
-                $"the image booted but these sections never ran: {string.Join(", ", missing)}\n\n--- serial log ---\n{log}");
+        // Markers prove the code ran; these prove it computed the right thing.
+        foreach (var expected in ExpectedOutput)
+            Assert.True(log.Contains(expected),
+                $"expected output line not found: '{expected}'{Logs(log, userLog)}");
+    }
 
-            // Markers prove the code ran; these prove it computed the right thing. Each line
-            // is checked verbatim, so a miscompile shows up as a wrong number instead of as
-            // a silent pass.
-            foreach (var expected in ExpectedOutput)
-                Assert.True(log.Contains(expected),
-                    $"expected output line not found: '{expected}'\n\n--- serial log ---\n{log}");
-        }
-        finally
-        {
-            try { Directory.Delete(work, recursive: true); } catch { }
-        }
+    /// <summary>
+    /// Asserts every marker, with its realm's prefix, reached the channel it belongs on.
+    /// </summary>
+    private static void AssertMarkers(
+        string[] markers, string prefix, string channel, string channelName, string log, string userLog)
+    {
+        var missing = markers.Where(m => !channel.Contains(prefix + m)).ToList();
+        Assert.True(missing.Count == 0,
+            $"the image booted but these sections never reached {channelName}: " +
+            $"{string.Join(", ", missing)}{Logs(log, userLog)}");
+    }
+
+    private static string Logs(string log, string userLog) =>
+        $"\n\n--- COM1/stdio ---\n{log}\n--- COM3/user-debug.log ---\n{userLog}";
+
+    /// <summary>
+    /// Reads a serial capture, tolerating QEMU never having created it.
+    /// </summary>
+    private static string ReadIfPresent(string path)
+    {
+        try { return File.Exists(path) ? File.ReadAllText(path) : "<not written>"; }
+        catch (IOException) { return "<unreadable>"; }
     }
 }

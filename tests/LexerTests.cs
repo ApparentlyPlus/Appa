@@ -3,8 +3,8 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Inline string-literal coverage of the lexer: every token kind reachable from a
-/// minimal source snippet, plus the interpolation/escape edge cases.
+/// Inline string-literal coverage of the lexer: every token kind reachable from a minimal source
+/// snippet, plus the interpolation/escape edge cases.
 /// </summary>
 public class LexerTests
 {
@@ -152,7 +152,7 @@ public class LexerTests
     [InlineData(":", nameof(TK.Colon))]
     [InlineData(".", nameof(TK.Dot))]
     [InlineData("=", nameof(TK.Eq))]
-    public void StructuralPunctuationLexesToItsOwnKind(string src, string expectedKind)
+    public void Punctuation(string src, string expectedKind)
     {
         var tokens = SingleFileCompile.Tokenize(src);
         Assert.Equal(Enum.Parse<TK>(expectedKind), tokens[0].Kind);
@@ -194,7 +194,7 @@ public class LexerTests
     [InlineData("\"a\\nb\"")]
     [InlineData("\"tab\\ttab\"")]
     [InlineData("\"quote\\\"quote\"")]
-    public void RecognizedStringEscapesAreAccepted(string src)
+    public void KnownEscapesOk(string src)
     {
         var tokens = SingleFileCompile.Tokenize(src);
         Assert.Equal(TK.StrLit, tokens[0].Kind);
@@ -227,7 +227,7 @@ public class LexerTests
     }
 
     [Fact]
-    public void InterpolatedStringSplitsIntoSegmentsAndExprTokens()
+    public void InterpolationSplits()
     {
         var tokens = SingleFileCompile.Tokenize("$\"count={n}\"");
         Assert.Equal(TK.InterpStrStart, tokens[0].Kind);
@@ -243,7 +243,7 @@ public class LexerTests
     }
 
     [Fact]
-    public void DoubledBracesInInterpolationAreLiteral()
+    public void DoubledBracesLiteral()
     {
         var tokens = SingleFileCompile.Tokenize("$\"{{literal}}\"");
         Assert.Equal(TK.InterpStrStart, tokens[0].Kind);
@@ -253,7 +253,7 @@ public class LexerTests
     }
 
     [Fact]
-    public void EscapeInsideInterpolationLiteralSegmentIsKeptRaw()
+    public void LiteralSegmentEscapeRaw()
     {
         var tokens = SingleFileCompile.Tokenize("$\"line1\\nline2\"");
         Assert.Equal(TK.StrLit, tokens[1].Kind);
@@ -261,7 +261,7 @@ public class LexerTests
     }
 
     [Fact]
-    public void UnrecognizedEscapeInsideInterpolationThrows()
+    public void BadInterpEscapeThrows()
     {
         Assert.Throws<ParseException>(() => SingleFileCompile.Tokenize("$\"bad\\qescape\""));
     }
