@@ -13,7 +13,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
 {
     private readonly SymbolTable _sym = new();
     private readonly HashSet<string> _hasInit = [];
-    private readonly HashSet<string> _declaredClasses = [];
+    private readonly HashSet<string> _types = [];
     private readonly Dictionary<string, HashSet<string>> _fldNames = [];
     private readonly Dictionary<string, HashSet<string>> _mthNames = [];
     private readonly Dictionary<string, HashSet<string>> _mthSigs = [];
@@ -112,11 +112,15 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
                 P1Extern(ed, file);
                 break;
             case EnumDecl ed:
+                if (!_types.Add(ed.Name))
+                    diag.Error(Codes.DuplicateName, file, ed.Span, $"type '{ed.Name}' is already declared");
                 var enumNames = new string[ed.Members.Length];
                 for (int i = 0; i < enumNames.Length; i++) enumNames[i] = ed.Members[i].Name;
                 _sym.RegisterEnum(ed.Name, enumNames);
                 break;
             case UnionDecl ud:
+                if (!_types.Add(ud.Name))
+                    diag.Error(Codes.DuplicateName, file, ud.Span, $"type '{ud.Name}' is already declared");
                 _sym.RegisterUnion(ud.Name, [.. ud.Variants]);
                 break;
         }
@@ -125,7 +129,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
     private void P1Class(ClassDecl cd, string file)
     {
         // Throw an error if the class name is already declared, but still register it so the resolver can find it.
-        if (!_declaredClasses.Add(cd.Name))
+        if (!_types.Add(cd.Name))
             diag.Error(Codes.DuplicateName, file, cd.Span, $"type '{Mangler.DisplayName(cd.Name)}' is already declared");
 
         // Register the class in the symbol table, and if it's a module, add it to the modules set.
@@ -285,7 +289,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
 
     private void P1NativeType(NativeTypeDecl nd, string file)
     {
-        if (!_declaredClasses.Add(nd.Name))
+        if (!_types.Add(nd.Name))
             diag.Error(Codes.DuplicateName, file, nd.Span, $"type '{nd.Name}' is already declared");
         _sym.RegisterClass(nd.Name, file);
         _preStructs.Add(nd.Name);

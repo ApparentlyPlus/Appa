@@ -6,11 +6,15 @@ internal sealed class TypeResolver(
     HashSet<string> nativeStructs,
     HashSet<string> opaqueFieldClasses,
     Dictionary<string, HashSet<string>> visible,
+    Dictionary<string, string> genericRequestFile,
     bool releaseMode,
     DiagnosticBag diag)
 {
     // Modules visible to the file currently being resolved (set per file).
     private HashSet<string> _scope = [];
+
+    // Scope for the file currently being resolved, before any per-item widening.
+    private HashSet<string> _fileScope = [];
 
     private bool ClassInScope(string name)
     {
@@ -1367,13 +1371,34 @@ internal sealed class TypeResolver(
             CollectFuncTemplates(prog.Items, "none", file);
         foreach (var (prog, file) in programs)
         {
-            _scope = visible.GetValueOrDefault(file, [file]);
+            _fileScope = visible.GetValueOrDefault(file, [file]);
             var ctx = new ResolveCtx(file, "none", "", null, false, false, false, false, "", 0, new ScopeStack());
             foreach (var item in prog.Items)
+            {
+                _scope = ScopeFor(item, file);
                 ResolveTop(item, ctx, module);
+            }
+            _scope = _fileScope;
         }
         DrainGenericInstances(module);
         return module;
+    }
+
+    /// <summary>
+    /// The module scope a top-level item resolves under. Almost always this is just the enclosing
+    /// file's scope. The exception is a stamped generic instance: the Monomorphizer splices it into
+    /// the file that declared the template, but its type arguments were named at the use site.
+    /// </summary>
+    private HashSet<string> ScopeFor(TopLevel item, string file)
+    {
+        if (item is not ClassDecl cd) return _fileScope;
+        if (!genericRequestFile.TryGetValue(cd.Name, out var requester)) return _fileScope;
+        if (requester == file) return _fileScope;
+        if (!visible.TryGetValue(requester, out var requesterScope)) return _fileScope;
+
+        var widened = new HashSet<string>(_fileScope, StringComparer.OrdinalIgnoreCase);
+        widened.UnionWith(requesterScope);
+        return widened;
     }
 
     private void CollectFuncTemplates(TopLevel[] items, string context, string file)
@@ -3218,7 +3243,7 @@ internal sealed class TypeResolver(
             return new IrInstanceCall(recv, Mangler.FreeFunc(ma.Member, [], false, false, false), IrType.Void, args);
         }
 
-        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: name(args)
+        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: name(args)
         if (ce.Callee is IdentExpr id)
         {
             // local variable holding a function pointer shadows any free function of the same name
