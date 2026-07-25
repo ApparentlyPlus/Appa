@@ -1,37 +1,16 @@
 namespace Appa;
 
-/// <summary>
-/// ARC lowering pass. Rewrites each function body into flat IR with ownership made explicit -
-/// owning locals are released at scope exit, return, break, and throw. After this pass the emitter
-/// prints the IR with no ARC logic of its own.
-/// </summary>
 internal sealed class Ownership(IrModule module)
 {
-    private readonly HashSet<string> _managed = InitializeManaged(module);
-
-    private static HashSet<string> InitializeManaged(IrModule m)
-    {
-        var set = new HashSet<string>(m.Classes.Count);
-        for (int i = 0; i < m.Classes.Count; i++)
-        {
-            var c = m.Classes[i];
-            if (!c.IsModule)
-                set.Add(c.Name);
-        }
-        return set;
-    }
+    private readonly ManagedTypes _managed = new(module);
 
     private readonly string _retain = Role(module, Roles.Retain);
     private readonly string _release = Role(module, Roles.Release);
 
     /// <summary>
-    /// The intrinsic symbol for a role, or a `gata_MISSING_*` placeholder if unbound. Deliberately
-    /// silent, and the silence is load bearing. BuildModule (and therefore this pass) legitimately
-    /// runs over stdlib free input, SingleFileCompile checks an import-free source string with no
-    /// libgata at all, so an unbound ARC role here doesn't by itself mean a broken build. A real
-    /// build always imports libgata, which declares String and therefore a non-module class, so
-    /// Pipeline.ValidateIntrinsics requires the whole ARC role set before emission and reports G019
-    /// there if any of it is unbound.
+    /// The intrinsic symbol for a role, or a `gata_MISSING_*` placeholder. Doesn't complain on its own: this pass
+    /// runs over stdlib-free input too, and a real build has Pipeline.ValidateIntrinsics demand the
+    /// whole role set before emission.
     /// </summary>
     private static string Role(IrModule m, string role)
     {
@@ -40,7 +19,7 @@ internal sealed class Ownership(IrModule module)
 
     private bool IsManaged(IrType t)
     {
-        return t is IrClassRef cr && _managed.Contains(cr.ClassName);
+        return _managed.IsManaged(t);
     }
 
     private bool IsProducer(IrExpr e)
@@ -95,10 +74,9 @@ internal sealed class Ownership(IrModule module)
     // handler; the resolver has already rejected any `assign` that could reach here with it unset.
     private IrVar? _asgnDst;
 
-    // Inside `unsafe`, automatic reference counting is suppressed: owning stores,
-    // owner tracking, consume-retains and producer hoisting all step aside, so the
-    // author manages element lifetimes by hand via retain/release. Exits (return /
-    // break / throw) still release owners from the enclosing safe frames.
+    // Inside `unsafe`, we turn ARC off: owning stores, owner tracking, consume-retains and
+    // producer hoisting all step aside, and you have to manage lifetimes by hand. Exits still
+    // release owners from the enclosing safe frames.
     private bool _inUnsafe;
 
     // Zero-allocation side-effect and cleanup lists
@@ -254,10 +232,9 @@ internal sealed class Ownership(IrModule module)
     }
 
     /// <summary>
-    /// Splices this frame's defers (in LIFO order) then releases its owning locals. Deferred cleanup
-    /// runs before owners are released so a defer can still use a local before ARC touches its
-    /// refcount. Re-lowered fresh at each splice site so each occurrence gets its own hoisted-temp
-    /// names.
+    /// Splices this frame's defers in LIFO order, then releases its owning locals - that order so a
+    /// defer can still use a local before ARC touches its refcount. Re-lowered at each splice site so
+    /// every occurrence gets its own hoisted-temp names.
     /// </summary>
     private void ReleaseFrame(Frame f, List<IrStmt> outs)
     {
@@ -273,11 +250,9 @@ internal sealed class Ownership(IrModule module)
     }
 
     /// <summary>
-    /// Releases all frames from innermost outward, stopping after the first frame where stopAfter
-    /// returns true. Used by early-exit statements such as return, break, and throw. The frame stack
-    /// is snapshotted first because ReleaseFrame re-lowers deferred actions, and a block-bodied 'defer
-    /// { ... }' lowers through LowerBlock, which pushes and pops a frame. Iterating the live stack
-    /// instead would invalidate the enumerator on the first such defer.
+    /// Releases frames innermost outward until stopAfter returns true; used by return, break and
+    /// throw. We snapshot the stack first because ReleaseFrame re-lowers defers, and a block-bodied
+    /// one pushes a frame that would invalidate the enumerator.
     /// </summary>
     private void ReleaseForExit(List<IrStmt> outs, Func<Frame, bool> stopAfter)
     {
@@ -294,14 +269,26 @@ internal sealed class Ownership(IrModule module)
         if (_frames.Count > 0) _frames.Peek().AddOwner(name, type);
     }
 
+    /// <summary>
+    /// Wraps an expression in a release call. A class goes to the runtime intrinsic, a managed union
+    /// to its own generated release - both plain static calls, so every exit path here gets union
+    /// support without a union case of its own.
+    /// </summary>
     private IrExprStmt ReleaseStmt(IrExpr e)
     {
-        return new IrExprStmt(new IrStaticCall(_release, IrType.Void, [e]));
+        string fn = e.Type is IrUnionType ut ? Mangler.UnionRelease(ut.Name) : _release;
+        return new IrExprStmt(new IrStaticCall(fn, IrType.Void, [e]));
     }
 
+    /// <summary>
+    /// Wraps an expression in a retain call, returning a new expression that owns the value. The
+    /// generated union retain returns the union by value so it composes here exactly as the runtime
+    /// intrinsic does for a pointer.
+    /// </summary>
     private IrStaticCall Retain(IrExpr e)
     {
-        return new IrStaticCall(_retain, e.Type, [e]) { Span = e.Span };
+        string fn = e.Type is IrUnionType ut ? Mangler.UnionRetain(ut.Name) : _retain;
+        return new IrStaticCall(fn, e.Type, [e]) { Span = e.Span };
     }
 
     /// <summary>
@@ -409,15 +396,9 @@ internal sealed class Ownership(IrModule module)
     }
 
     /// <summary>
-    /// Lowers `let T x = f() catch { ... };` into a declaration plus a two armed branch: T x;
-    /// (NULL/{0} for managed and aggregate types) Result_T _res_x = f(...); if (_res_x.has_error) {
-    /// &lt;handler, with 'assign v' lowered to 'x = v'&gt; } else { x = _res_x.value; } The variable
-    /// is declared in the enclosing block and registered as an owner there, which is the whole point
-    /// of the construct: unlike a try block, the handler introduces no scope the value can be trapped
-    /// inside, so everything after this statement still sees x. Declaring it without an initializer
-    /// also makes the give-up path safe. A handler that leaves through `throw`/`return` never assigns,
-    /// but x is already in the frame's owner list by then; the emitter's NULL-initialization means the
-    /// unwind releases a null pointer, which the runtime's release() ignores.
+    /// Lowers `let T x = f() catch {...};` to a bare `T x;` plus an if/else over the Result, `assign
+    /// v` becoming `x = v`. x is owned by the enclosing block - the whole point, since a try would
+    /// trap it - and starts null, so the give-up path is safe.
     /// </summary>
     private void LowerCatchDecl(IrDeclVar dv, IrCatchCall cc, bool managed, List<IrStmt> outs)
     {
@@ -463,12 +444,9 @@ internal sealed class Ownership(IrModule module)
     }
 
     /// <summary>
-    /// Lowers `f() catch { ... };` in statement position, where the call's result is discarded:
-    /// Result_T _res_tmp_N = f(...); if (_res_tmp_N.has_error) { &lt;handler&gt; } else {
-    /// release(_res_tmp_N.value); } // managed inner type only There is no variable here, so the
-    /// resolver rejects `assign` in this position. The success arm still has to release: the call
-    /// handed back a +1 reference that nothing else will own. The failure arm must not - on that path
-    /// the Result's value field was never set.
+    /// Lowers `f() catch { ... };` in statement position, where the result is discarded. No variable,
+    /// so the resolver rejects `assign` here. The success arm still releases the +1 nothing else will
+    /// own; the failure arm must not, since value was never set.
     /// </summary>
     private void LowerCatchExprStmt(IrCatchCall cc, List<IrStmt> outs)
     {
@@ -970,10 +948,9 @@ internal sealed class Ownership(IrModule module)
     }
 
     /// <summary>
-    /// A ternary evaluates exactly one arm at runtime, so an arm's hoists/retains must never spill
-    /// into the surrounding unconditional pre. Non-managed arms with nothing to sequence stay inline;
-    /// otherwise both arms materialise into a temp via if/else. A managed temp is owned (+1) and
-    /// released by the caller's frame (borrow) or consumed.
+    /// A ternary evaluates one arm, so an arm's hoists must never spill into the unconditional pre.
+    /// Arms with nothing to sequence stay inline; otherwise both materialise into a temp via if/else,
+    /// owned at +1 and released by the caller's frame.
     /// </summary>
     private IrExpr FlattenTernary(IrTernary t, bool owned)
     {
@@ -1058,8 +1035,6 @@ internal sealed class Ownership(IrModule module)
     {
         string v = Tmp("_ci");
         var ct = new IrClassRef(ni.ClassName);
-
-        int apStart = _pre.Count;
         int acStart = _cl.Count;
         var args = FlattenArgs(ni.Args);
 
@@ -1072,7 +1047,6 @@ internal sealed class Ownership(IrModule module)
 
         foreach (var el in ni.Inits)
         {
-            int epStart = _pre.Count;
             int ecStart = _cl.Count;
             IrExpr es = Flatten(el, true);
             int ecCount = _cl.Count - ecStart;

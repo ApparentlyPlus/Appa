@@ -4,10 +4,9 @@ using System.Collections.Frozen;
 
 #region Primitive types
 
-// Single source of truth I maintain for scalar types: a single frozen table carrying each primitive's
-// fixed-width C spelling, family, and numeric promotion rank. Every other predicate and
-// list (spelling set, integer family, promotion ranks) is derived from this table, so
-// adding a primitive is a one-line change that can't drift across passes.
+// Single source of truth I maintain for scalar types: a frozen table of each primitive's C spelling, family
+// and promotion rank. Every other predicate and list derives from it, so adding a primitive is
+// one line that can't drift across passes.
 internal static class PrimTypes
 {
     internal readonly record struct PrimInfo(string CType, bool IsInt, bool IsFloatTy, int Rank);
@@ -240,7 +239,7 @@ internal record IrFuncPtrType(IrType Ret, List<IrType> Params) : IrType
         }
     )}";
 
-    // Computed on every call - see IrEnumType.ToCType for why this can't be cached.
+    // Computed on every call
     public override string ToCType()
     {
         return Mangler.Class($"Fn_{Ret.MangledName}__{(
@@ -275,14 +274,6 @@ internal record IrUnionType(string Name) : IrType
 
 internal abstract record IrExpr(IrType Type) { public TextSpan Span { get; init; } = TextSpan.None; }
 
-// Note for literals:
-
-// IrLitInt - Value is the literal's 64-bit bit pattern. T is the type selected by
-// suffix or magnitude (int by default). CText, when set, is the exact C
-// text to emit (hex forms, suffixed forms); otherwise Value is printed.
-// IrLitFloat - Raw is emitted verbatim (valid C including exponent and trailing `f`).
-// T is double by default, float for an `f` suffix.
-
 internal record IrLitInt(long Value, IrType? T = null, string? CText = null) : IrExpr(T ?? IrType.Int);
 
 internal record IrLitChar(int Codepoint) : IrExpr(IrType.Char);
@@ -315,12 +306,9 @@ internal record IrThrowsCall(string CName, IrType InnerType, List<IrExpr> Args) 
 internal record IrThrowsInstanceCall(IrExpr Recv, string CName, IrType InnerType, List<IrExpr> Args) : IrExpr(new IrResultType(InnerType));
 
 /// <summary>
-/// A throwing call carrying its own inline failure handler (`f() catch { ... }`). Note here that
-/// unlike IrThrowsCall, whose type is the Result wrapper because the caller still has to test it,
-/// this node's type is the inner type: the handler is guaranteed to have supplied a value on the
-/// failure path, so by the time control resumes the value is unconditionally there. Call is an
-/// IrThrowsCall or IrThrowsInstanceCall; the ARC pass splits the pair into a declaration plus an
-/// if/else and never lets this node reach the emitter.
+/// A throwing call carrying its own inline failure handler (`f() catch { ... }`). Its type is the
+/// inner type, not IrThrowsCall's Result wrapper, since the handler always supplies a value. The
+/// ARC pass splits it into a declaration plus an if/else before the emitter.
 /// </summary>
 internal record IrCatchCall(IrExpr Call, IrBlock Handler, IrType InnerType) : IrExpr(InnerType);
 
@@ -489,10 +477,9 @@ internal record IrField(string Name, IrType Type, IrExpr? Init);
 internal record RawFieldBlock(string C);
 
 /// <summary>
-/// An operator overload defined on a class. Body is null for native operators; Native carries the
-/// C text instead. IsStatic is true only for the one parameter form of 'as' (a static factory
-/// converting its parameter to self, eg. String's 'operator String func as(char c)') - every other
-/// operator, including zero-parameter 'as', is an instance operator over self.
+/// An operator overload on a class; Body is null for native ones, which carry C text. IsStatic is
+/// true only for one-parameter 'as', a factory converting its parameter to self - every other
+/// operator, zero-parameter 'as' included, is an instance operator.
 /// </summary>
 internal record IrOperator(
     string Op,
@@ -572,11 +559,8 @@ internal record IrModule(
     List<IrUnion> Unions
 )
 {
-    // The realms a build emits are those the environment declared via @preamble:
-    // (kernel)/(boot) -> kernel realm; (user) -> user realm. Computed on every access,
-    // not cached at construction - NativeBlocks is populated by ResolveTop's Add calls
-    // on this same instance after the constructor already ran, so a get-only property
-    // initializer here would always see an empty list.
+    // Realms come from the environment's @preamble targets. Computed per access rather than
+    // cached, since ResolveTop populates NativeBlocks on this instance after the constructor ran.
     public bool HasKernelRealm => NativeBlocks.Any(nb =>
         nb.Vis == Visibility.Kernel && nb.Section is NativeSection.Preamble or NativeSection.Boot);
 

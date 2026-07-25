@@ -12,10 +12,11 @@ internal record Program(TopLevel[] Items)
 }
 
 /// <summary>
-/// A generic instantiation site found during parsing, eg. List[int]. The Monomorphizer reads these
-/// to know which concrete copies to generate before the type resolver runs.
+/// A generic instantiation site found during parsing, telling the Monomorphizer which concrete
+/// copies to stamp. Args is mangled ("int"); ArgSpecs keeps the same arguments unflattened, so
+/// substituting inside them stays structural (not string surgery).
 /// </summary>
-internal record GenericUse(string Base, string[] Args, TextSpan Span);
+internal record GenericUse(string Base, string[] Args, TextSpan Span, NamedSpec[]? ArgSpecs = null);
 
 #region Top-level declarations
 
@@ -91,10 +92,12 @@ internal record EnumDecl(string Name, EnumMember[] Members, TextSpan Span, Annot
 internal record EnumMember(string Name, Expr? Value, TextSpan Span);
 
 /// <summary>
-/// union Name { Circle(float radius), Square(float side), Point } is a tagged union. Each variant
-/// either carries named fields or no payload. Lowered to a tag enum + C union.
+/// A tagged union; each variant carries named fields or no payload, lowered to a tag enum plus a C
+/// union. GenericParams is non-empty for a template, which the Monomorphizer replaces with one
+/// stamped UnionDecl per instantiation.
 /// </summary>
-internal record UnionDecl(string Name, UnionVariant[] Variants, TextSpan Span, Annotation[]? Annotations = null) : TopLevel(Span);
+internal record UnionDecl(string Name, string[] GenericParams, UnionVariant[] Variants,
+                          TextSpan Span, Annotation[]? Annotations = null) : TopLevel(Span);
 
 internal record UnionVariant(string Name, Param[] Fields, TextSpan Span);
 
@@ -168,10 +171,9 @@ internal record NativeMethodBody(NativeBody Native) : MethodBody;
 #region Process / thread
 
 /// <summary>
-/// A thread inside a process. Points at exactly one entry function. Threads don't carry their own
-/// deployment mode, that belongs to the process. Mode is non-null only when the source explicitly
-/// (and invalidly) wrote 'foreground'/'background' before 'thread'; the type resolver rejects that
-/// as G043.
+/// A thread inside a process, pointing at exactly one entry function. Deployment mode belongs to
+/// the process, so Mode is non-null only when the source invalidly wrote one before 'thread' -
+/// which the resolver rejects as G043.
 /// </summary>
 internal record ThreadDecl(string Name, string? Mode, EntryFuncDecl Entry, TextSpan Span);
 
@@ -197,10 +199,9 @@ internal abstract record TypeSpec(TextSpan Span)
 }
 
 /// <summary>
-/// A named type: a primitive, class, enum, union, or generic instantiation. Args holds the generic
-/// type arguments structurally (each itself a named type, since Gata type arguments can't be
-/// pointers, arrays, or function types). Mangled flattens the name the way the rest of the
-/// compiler identifies the type: Base or Base_Arg1_Arg2.
+/// A named type: primitive, class, enum, union or generic instantiation. Args holds the type
+/// arguments structurally, each itself a named type. Mangled flattens the name the way the rest of
+/// the compiler identifies it: Base or Base_Arg1_Arg2.
 /// </summary>
 internal sealed record NamedSpec(string Name, NamedSpec[] Args, TextSpan Span) : TypeSpec(Span)
 {
@@ -465,6 +466,22 @@ internal record MemberAccessExpr(Expr Object, string Member, TextSpan Span) : Ex
 
 internal record IndexExpr(Expr Object, Expr Index, TextSpan Span) : Expr(Span);
 
+/// <summary>
+/// 'Name[Args]' where a value is expected, as in 'Maybe[int].Found(7)'. With one identifier in the
+/// brackets this is the same tokens as an index, so the parser keeps both readings - Args and
+/// IndexForm - and the resolver picks, knowing what is in scope.
+/// </summary>
+internal record GenericTypeRefExpr(string Name, NamedSpec[] Args, Expr? IndexForm, TextSpan Span) : Expr(Span)
+{
+    public string Mangled => new NamedSpec(Name, Args, Span).Mangled;
+
+    /// <summary>
+    /// The reference as written, e.g. Maybe[int] - for diagnostics, which must never show a mangled
+    /// name for a type nobody spelled that way.
+    /// </summary>
+    public string Written => $"{Name}[{string.Join(", ", Args.Select(a => Mangler.DisplayName(a.Mangled)))}]";
+}
+
 internal record BinExpr(BinOp Op, Expr Left, Expr Right, TextSpan Span) : Expr(Span);
 
 internal record TernaryExpr(Expr Cond, Expr Then, Expr Else, TextSpan Span) : Expr(Span);
@@ -571,10 +588,9 @@ internal record DeferStmt(Stmt Action, TextSpan Span) : Stmt(Span);
 internal record ThrowStmt(TextSpan Span) : Stmt(Span);
 
 /// <summary>
-/// `assign expr;` - supplies the replacement value for the declaration a `catch` handler is
-/// attached to, then resumes execution after it. Legal only inside such a handler. Spelled with
-/// its own keyword instead of reusing `return` so it can never be misread as returning out of the
-/// enclosing function.
+/// `assign expr;` supplies the replacement value for the declaration a `catch` handler is attached
+/// to, then resumes after it. We gave it its own keyword instead of overloading `return`, so it
+/// can never be misread as returning out of the enclosing function.
 /// </summary>
 internal record AssignValueStmt(Expr Value, TextSpan Span) : Stmt(Span);
 

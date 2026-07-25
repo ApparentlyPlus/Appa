@@ -1,19 +1,12 @@
 namespace Appa;
 
-/// <summary>
-/// The single authority for C identifiers. Every emitted name is produced here from a symbol's
-/// identity; no other pass spells a gata_ name. Definition and call sites read the same
-/// Symbol.CName assigned via this class once declarations are collected, so a definition and its
-/// callers can never disagree on a name.
-/// </summary>
 internal static class Mangler
 {
     public const string KernelEntry = "gata_kernelspace_main";
 
-    // C keywords and the handful of standard macros that behave like them. None of these
-    // is a Gata keyword, so all of them are ordinary identifiers a Gata program may use -
-    // and locals and parameters are the only names emitted verbatim, so they are the only
-    // names that can collide. Everything else already carries a gata_ prefix.
+    // C keywords and the standard macros that behave like them. None is a Gata keyword, so a
+    // program may use them all - and locals and parameters, the only names emitted verbatim, are
+    // therefore the only ones that can collide.
     private static readonly System.Collections.Frozen.FrozenSet<string> CReserved =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
         [
@@ -28,24 +21,18 @@ internal static class Mangler
         ], StringComparer.Ordinal);
 
     /// <summary>
-    /// The C spelling of a local variable or parameter name. Locals and parameters are the one
-    /// category of name the emitter prints as written - keeping them readable is the point, since they
-    /// are what a person reads the generated C for. That makes them the one category that can collide
-    /// with C's own vocabulary: 'struct', 'register' and 'signed' are all perfectly good Gata
-    /// identifiers, and each one used to produce C that wouldn't parse. A trailing underscore is
-    /// appended in exactly those cases, which C guarantees is never itself reserved. Must be applied
-    /// at every site that prints such a name - the declaration, the parameter list, and each reference
-    /// - so the three can never disagree.
+    /// The C spelling of a local or parameter name. These are the only names printed as written and so
+    /// the only ones that can collide with C's vocabulary; those get a trailing underscore. Apply at
+    /// every site that prints the name.
     /// </summary>
     public static string Local(string name)
     {
         return CReserved.Contains(name) ? name + "_" : name;
     }
 
-    // Prefixes the compiler itself generates local names from: Ownership's hoisting temps,
-    // Desugar's switch and match scrutinee temps, the throws lowering's Result temps and
-    // labels, the constructor's self parameter, and the Densifier's dense function tokens.
-    // Each is followed by a sequence number, except the fixed names checked separately.
+    // Prefixes the compiler generates local names from: hoisting temps, scrutinee temps, Result
+    // temps and labels, the constructor's self parameter, dense function tokens. Each is followed
+    // by a sequence number, except the fixed names checked separately.
     private static readonly string[] GeneratedPrefixes =
     [
         "_g", "_a", "_arr", "_asg", "_ci", "_col", "_e", "_fc", "_fi", "_first", "_if",
@@ -53,12 +40,9 @@ internal static class Mangler
     ];
 
     /// <summary>
-    /// True when a user-written local or parameter name would collide with a name the compiler
-    /// generates for its own temporaries. Renaming the user's version isn't an option here: the
-    /// generated names are emitted through the same path, so any rule that moves one moves the other
-    /// and the collision survives. Rejecting the name instead is unambiguous and costs the user a
-    /// rename of an identifier they had no reason to pick. Ordinary leading-underscore names such as
-    /// '_unused' are unaffected - only an exact generated shape matches.
+    /// True if a user-written local would collide with a compiler temporary. Renaming the user's is
+    /// not an option - both go through this path, so any rule that moves one moves the other. Only an
+    /// exact generated shape matches, so '_unused' is fine.
     /// </summary>
     public static bool IsReservedLocal(string name)
     {
@@ -97,6 +81,7 @@ internal static class Mangler
     public static void ResetGenericDisplay()
     {
         _genericInfo.Clear();
+        _genericTemplates.Clear();
     }
 
     public static void RegisterGenericInstance(string mangled, string baseName, List<string> args)
@@ -121,9 +106,36 @@ internal static class Mangler
         return false;
     }
 
+    // Base names of every generic template seen this build, whether or not anything
+    // instantiated them. Kept for diagnostics: a template nothing names as a type is replaced
+    // by nothing, so without this the base name looks like an undefined identifier.
+    [ThreadStatic] private static HashSet<string>? _genericTemplatesTls;
+    private static HashSet<string> _genericTemplates => _genericTemplatesTls ??= [];
+
+    public static void RegisterGenericTemplate(string baseName)
+    {
+        _genericTemplates.Add(baseName);
+    }
+
+    public static bool IsGenericTemplate(string baseName) => _genericTemplates.Contains(baseName);
+
+    /// <summary>
+    /// Every registered instantiation of a generic base name, mangled and ordinally sorted - which
+    /// stamped instance 'Maybe.Found(7)' means once the template is gone. Sorted because these reach
+    /// the user, and dictionary order isn't stable.
+    /// </summary>
+    public static List<string> InstancesOf(string baseName)
+    {
+        var found = new List<string>();
+        foreach (var (mangled, info) in _genericInfo)
+            if (info.Base == baseName) found.Add(mangled);
+        found.Sort(StringComparer.Ordinal);
+        return found;
+    }
+
     public static string DisplayName(string name)
     {
-        if (!_genericInfo.TryGetValue(name, out var info))
+        if (!_genericInfo.TryGetValue(name, out _))
         {
             return name;
         }
@@ -190,6 +202,26 @@ internal static class Mangler
         return $"gata_{unionName}_{variant}";
     }
 
+    /// <summary>
+    /// The C name of a managed union's generated retain, which switches on the tag and returns the
+    /// union unchanged so it composes like the runtime intrinsic. Not densified, since unions keep
+    /// their readable typedef name and one type must be spelled one way.
+    /// </summary>
+    public static string UnionRetain(string name)
+    {
+        return $"gata_{name}__retain";
+    }
+
+    public static string UnionRelease(string name)
+    {
+        return $"gata_{name}__release";
+    }
+
+    public static string UnionEq(string name)
+    {
+        return $"gata_{name}__eq";
+    }
+
     public static string Method(string owner, string name, IReadOnlyList<Param> ps, bool overloaded)
     {
         return $"gata_{owner}_{name}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
@@ -228,10 +260,9 @@ internal static class Mangler
     }
 
     /// <summary>
-    /// The C operator function name for an operator overload on the given class. 'overloaded' appends
-    /// a disambiguating suffix - only 'as' can have more than one overload per class today,
-    /// distinguished by its parameter type the same way every other parameterized operator or method
-    /// overload already is.
+    /// The C name for an operator overload. 'overloaded' appends a disambiguating suffix - only 'as'
+    /// can have more than one per class today, distinguished by parameter type as every other
+    /// parameterized overload already is.
     /// </summary>
     public static string Operator(string owner, string op, IReadOnlyList<Param> ps, bool overloaded)
     {

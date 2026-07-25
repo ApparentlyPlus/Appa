@@ -145,9 +145,8 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
 
     /// <summary>
     /// Verifies that no invalid annotations were attached to a declaration that can't use them.
-    /// @intrinsic and @preamble only bind to native blocks, native types, and functions. @keep and
-    /// @builtin are the two annotations a class or module can carry; everything else rejects all of
-    /// them.
+    /// @intrinsic and @preamble bind only to native blocks, native types and functions; @keep and
+    /// @builtin are what a class or module may carry, and everything else rejects all of them.
     /// </summary>
     private static void RejectAnns(Annotation[] anns, string what, bool allowKeep = false, bool allowBuiltin = false)
     {
@@ -409,7 +408,24 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     private UnionDecl ParseUnionDecl(Annotation[] anns, int s)
     {
         Expect(TK.Union);
+        int ns = Cur.Span.Start;
         var name = Expect(TK.Ident).Value;
+
+        // Type parameters, registered and mangled exactly as ParseClassDecl does, so the
+        // Monomorphizer discovers the template through the same GenericUse channel.
+        List<string> generics = [];
+        if (At(TK.LBrack))
+        {
+            Advance();
+            generics.Add(ExpectBareGenericParam());
+            while (Try(TK.Comma)) generics.Add(ExpectBareGenericParam());
+            Expect(TK.RBrack);
+
+            var genericsArray = generics.ToArray();
+            _gu.Add(new GenericUse(name, genericsArray, To(ns)));
+            name = name + "_" + string.Join("_", genericsArray);
+        }
+
         Expect(TK.LBrace);
         List<UnionVariant>? variants = null;
         if (!At(TK.RBrace) && !At(TK.EOF))
@@ -429,7 +445,7 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
             }
         }
         Expect(TK.RBrace);
-        return new UnionDecl(name, variants?.ToArray() ?? [], To(s), anns);
+        return new UnionDecl(name, [.. generics], variants?.ToArray() ?? [], To(s), anns);
     }
 
     /// <summary>
@@ -480,7 +496,7 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         var spec = new NamedSpec(name, [.. args], To(s));
         var mangledArgs = new string[args.Count];
         for (int i = 0; i < args.Count; i++) mangledArgs[i] = args[i].Mangled;
-        _gu.Add(new GenericUse(name, mangledArgs, To(s)));
+        _gu.Add(new GenericUse(name, mangledArgs, To(s), [.. args]));
         return spec;
     }
 
@@ -713,10 +729,9 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     #region Process and thread
 
     /// <summary>
-    /// Parses a process declaration. Requires exactly one foreground/background mode, spelled either
-    /// as a leading keyword or a trailing colon-suffixed one -- never both, never neither. The mode is
-    /// a real semantic choice (TTY/keyboard focus ownership, scheduling visibility), not cosmetic, so
-    /// it doesn't default silently.
+    /// Parses a process declaration, requiring exactly one foreground/background mode - leading
+    /// keyword or trailing colon form, never both, never neither. The mode owns TTY focus and
+    /// scheduling visibility, so it isn't allowed to default silently.
     /// </summary>
     private ProcessDecl ParseProcessDeclTop()
     {
@@ -767,9 +782,9 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     }
 
     /// <summary>
-    /// Parses the entry function of a thread. Threads are pure topology, not scopes, so nested threads
-    /// and helper functions defined inside the body are hard errors. A thread entry is invoked through
-    /// a fixed void(*)(void*) ABI so return types and access modifiers are rejected.
+    /// Parses the entry function of a thread. Threads are pure topology, not scopes, so a nested
+    /// thread or helper function in the body is a hard error, and the fixed void(*)(void*) ABI means
+    /// return types and access modifiers are rejected too.
     /// </summary>
     private EntryFuncDecl ParseThreadEntry()
     {
@@ -853,7 +868,8 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         if (At(TK.Break)) { Advance(); Expect(TK.Semi); return new BreakStmt(To(s)); }
         if (At(TK.Continue)) { Advance(); Expect(TK.Semi); return new ContinueStmt(To(s)); }
 
-        // Throw and debug statements aren't expressions, so we handle them here instead of in ParseExprOrAssign.
+        // Throw and debug statements aren't expressions, so we handle them here instead of
+        // in ParseExprOrAssign.
         if (At(TK.Throw)) {
             Advance();
             Expect(TK.Semi);
@@ -876,7 +892,8 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
             return new DebugStmt(raw, To(s));
         }
 
-        // Panic is a statement, not an expression, so it must be handled here instead of in ParseExprOrAssign.
+        // Panic is a statement, not an expression, so it must be handled here instead of in
+        // ParseExprOrAssign.
         if (At(TK.Panic)) {
             Advance();
             if (!At(TK.StrLit)) Fail("'panic' takes a string literal", hints: ["e.g. panic \"message\";"]);
@@ -1300,8 +1317,8 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     }
 
     /// <summary>
-    /// Parses prefix unary operators. '&' and '*' are only legal inside unsafe blocks but are accepted
-    /// here; the type checker enforces the restriction.
+    /// Parses prefix unary operators. '&amp;' and '*' are only legal inside unsafe blocks but are
+    /// accepted here; the type checker enforces the restriction.
     /// </summary>
     private Expr ParseUnary()
     {
@@ -1331,7 +1348,7 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
             if (At(TK.Inc)) { Advance(); expr = new PostfixExpr(PostfixOp.Inc, expr, To(s)); }
             else if (At(TK.Dec)) { Advance(); expr = new PostfixExpr(PostfixOp.Dec, expr, To(s)); }
             else if (At(TK.Dot)) { Advance(); expr = new MemberAccessExpr(expr, Expect(TK.Ident).Value, To(s)); }
-            else if (At(TK.LBrack)) { Advance(); var idx = ParseExpr(); Expect(TK.RBrack); expr = new IndexExpr(expr, idx, To(s)); }
+            else if (At(TK.LBrack)) { expr = ParseBracketed(expr, s); }
             else if (At(TK.LParen)) { Advance(); var args = ParseArgList(); Expect(TK.RParen); expr = new CallExpr(expr, args, To(s)); }
             else if (At(TK.Catch))
             {
@@ -1344,6 +1361,86 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
             else break;
         }
         return expr;
+    }
+
+    /// <summary>
+    /// Parses '[ ... ]' after an expression: an index, a generic type reference, or a node carrying
+    /// both for the resolver. Only 'Ident[...].' can be a type, and a failed reading is rolled back
+    /// whole - cursor, depth and generic-use registrations.
+    /// </summary>
+    private Expr ParseBracketed(Expr expr, int s)
+    {
+        if (expr is not IdentExpr id) return ParseIndexRest(expr, s);
+
+        var start = Mark();
+
+        // The type reading. It needs a '.' after the brackets: 'Maybe[int]' on its own is a type
+        // in value position, which is never legal, and reading it as one only worsens the error.
+        NamedSpec[]? typeArgs = null;
+        var typeEnd = start;
+        List<GenericUse> typeUses = [];
+        try
+        {
+            Advance();
+            var args = new List<NamedSpec> { ParseTypeName() };
+            while (Try(TK.Comma)) args.Add(ParseTypeName());
+            if (At(TK.RBrack))
+            {
+                Advance();
+                if (At(TK.Dot))
+                {
+                    typeArgs = [.. args];
+                    typeEnd = Mark();
+                    typeUses = _gu.GetRange(start.Uses, _gu.Count - start.Uses);
+                }
+            }
+        }
+        catch (ParseException) { /* not a type list; the index reading stands alone */ }
+
+        Rewind(start);
+        if (typeArgs == null) return ParseIndexRest(expr, s);
+
+        // The index reading, from the same starting token.
+        Expr? indexForm = null;
+        try
+        {
+            Advance();
+            var idx = ParseExpr();
+            if (At(TK.RBrack)) { Advance(); indexForm = idx; }
+        }
+        catch (ParseException) { /* not an expression; the type reading stands alone */ }
+
+        // Settle on the type reading: its registrations are restored from the copy taken above
+        // instead of by parsing the same tokens a third time.
+        Rewind(typeEnd with { Uses = start.Uses });
+        _gu.AddRange(typeUses);
+
+        return new GenericTypeRefExpr(id.Name, typeArgs, indexForm, To(s));
+    }
+
+    private readonly record struct Snapshot(int Pos, int End, int Depth, int Uses);
+
+    private Snapshot Mark() => new(_pp, _pe, _depth, _gu.Count);
+
+    /// <summary>
+    /// Restores the parser to a snapshot. Depth is part of it because a ParseException unwinds past
+    /// every ExitDepth, and the leak is cumulative: 195 ordinary 'a[0].x' expressions reached MaxDepth
+    /// and were rejected as nested too deeply.
+    /// </summary>
+    private void Rewind(Snapshot m)
+    {
+        _pp = m.Pos;
+        _pe = m.End;
+        _depth = m.Depth;
+        if (_gu.Count > m.Uses) _gu.RemoveRange(m.Uses, _gu.Count - m.Uses);
+    }
+
+    private Expr ParseIndexRest(Expr obj, int s)
+    {
+        Advance();
+        var idx = ParseExpr();
+        Expect(TK.RBrack);
+        return new IndexExpr(obj, idx, To(s));
     }
 
     /// <summary>
@@ -1398,7 +1495,8 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         if (At(TK.Null)) { Advance(); return new NullExpr(To(s)); }
         if (At(TK.InterpStrStart)) return ParseInterpStr(s);
 
-        // sizeof(Type) and default(Type) are special forms that take a type specifier in parentheses.
+        // sizeof(Type) and default(Type) are special forms that take a type specifier in
+        // parentheses.
         if (At(TK.Sizeof))
         {
             Advance(); Expect(TK.LParen);
@@ -1428,10 +1526,9 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
             return new ArrayLitExpr([.. elems], To(s));
         }
 
-        // Parenthesised expression or primitive cast. The type specifier is unambiguous because
-        // it must be a primitive keyword or identifier, and the cast is unambiguous because
-        // it must be followed by a unary expression. The parser doesn't allow user-defined
-        // types in parentheses because that would be ambiguous with a grouped expression.
+        // Parenthesised expression or primitive cast. Unambiguous because the type must be a
+        // primitive keyword or identifier and the cast must be followed by a unary expression.
+        // User-defined types aren't allowed here - they would collide with a grouped expression.
         if (At(TK.LParen))
         {
             Advance();
@@ -1472,11 +1569,9 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     }
 
     /// <summary>
-    /// Parses a 'new' expression. After the type spec, an optional '(' constructor arg list and an
-    /// optional collection initializer (either '{' or '[' delimited) may each follow, independently of
-    /// one another - 'new Foo(args) { init }' is legal. A bare 'new Type' with neither parses too; the
-    /// type resolver decides what that means, and rejects it with NewOnNonClass for anything that is
-    /// not a class.
+    /// Parses a 'new' expression. An optional constructor arg list and an optional collection
+    /// initializer may each follow the type spec, independently. A bare 'new Type' parses too; the
+    /// resolver rejects it with NewOnNonClass for anything but a class.
     /// </summary>
     private NewExpr ParseNewExpr(int s)
     {
@@ -1487,12 +1582,12 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         {
             Advance(); args = ParseArgList(); Expect(TK.RParen);
         }
-        if (At(TK.LBrace)) return new NewExpr(type, args, ParseCollectionInit(TK.LBrace, TK.RBrace), To(s));
-        if (At(TK.LBrack)) return new NewExpr(type, args, ParseCollectionInit(TK.LBrack, TK.RBrack), To(s));
+        if (At(TK.LBrace)) return new NewExpr(type, args, ParseCollectionInit(TK.RBrace), To(s));
+        if (At(TK.LBrack)) return new NewExpr(type, args, ParseCollectionInit(TK.RBrack), To(s));
         return new NewExpr(type, args, [], To(s));
     }
 
-    private Expr[] ParseCollectionInit(TK open, TK close)
+    private Expr[] ParseCollectionInit(TK close)
     {
         Advance(); // opening delimiter
         if (At(close)) { Advance(); return []; }

@@ -1,11 +1,5 @@
 namespace Appa;
 
-// A disk-free path for a single Gata source string with no imports - tests want to
-// go from a string literal straight to tokens, AST, diagnostics, or emitted C without
-// touching the filesystem or requiring a real @environment/libgata dir.
-/// <summary>
-/// Compiles a single, import-free Gata source string in-process for tests.
-/// </summary>
 internal static class SingleFileCompile
 {
     /// <summary>

@@ -4,12 +4,9 @@ using System.Net.Http;
 using System.Text.Json;
 
 /// <summary>
-/// Downloads one or more directory subtrees from a public GitHub repo at a given ref, writing
-/// files straight to local paths with each source prefix stripped - no zip involved. Uses the
-/// Trees API (one recursive call, shared across every requested directory) as the fast path,
-/// falling back to the Contents API (per-directory BFS) only if the tree response is truncated.
-/// Bounded concurrency, small retry/backoff, and GitHub rate-limit awareness on api.github.com
-/// calls.
+/// Downloads directory subtrees from a public GitHub repo straight to local paths, no zip
+/// involved. One recursive Trees call is the fast path, falling back to per-directory Contents BFS
+/// if truncated. Bounded concurrency, retry/backoff, and rate-limit awareness.
 /// </summary>
 internal static class GitHubDirDownloader
 {
@@ -20,20 +17,20 @@ internal static class GitHubDirDownloader
     private sealed record TreeEntry(string Path, string Type);
 
     /// <summary>
-    /// Downloads every file under each requested directory (keys of
-    /// <paramref name="directoryToLocalPath"/>, e.g. "envs/") into its paired local
-    /// directory, stripping the source prefix from each file's path.
+    /// Downloads every file under each requested directory (the keys of <paramref
+    /// name="toLocalPath"/>) into its paired local directory, stripping the source prefix from each
+    /// file's path.
     /// </summary>
     public static async Task DownloadDirectoriesAsync(
         string owner, string repo, string @ref,
-        IReadOnlyDictionary<string, string> directoryToLocalPath,
+        IReadOnlyDictionary<string, string> toLocalPath,
         HttpClient client,
         CancellationToken ct = default)
     {
         var (truncated, entries) = await FetchTreeAsync(owner, repo, @ref, client, ct);
 
         var files = new List<(TreeEntry Entry, string LocalPath)>();
-        foreach (var (prefix, localDir) in directoryToLocalPath)
+        foreach (var (prefix, localDir) in toLocalPath)
         {
             IReadOnlyList<TreeEntry> matches = truncated
                 ? await WalkContentsApiAsync(owner, repo, @ref, prefix.TrimEnd('/'), client, ct)
@@ -175,8 +172,8 @@ internal static class GitHubDirDownloader
     }
 
     /// <summary>
-    /// If the GitHub API response reports the rate limit is exhausted, waits until the reset time
-    /// (capped at <see cref="MaxRateLimitWait"/>) instead of failing fast.
+    /// If the response reports the rate limit exhausted, waits until the reset time, capped at <see
+    /// cref="MaxRateLimitWait"/> without failing right away.
     /// </summary>
     private static async Task RespectRateLimitAsync(HttpResponseMessage response, CancellationToken ct)
     {

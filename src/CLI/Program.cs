@@ -222,7 +222,7 @@ static (IrModule Module, IReadOnlyDictionary<string, string> Sourcemap, Capabili
         diag.Error(Codes.KernelBlockInHosted, "<environment>", TextSpan.None,
             "the active environment declares a kernel preamble, which is not allowed for a Hosted build");
     if (!diag.HasErrors) Pipeline.WarnReferenceCycles(module);
-    Pipeline.ReportGataFiles(attempted, diag, warnAsError);
+    Pipeline.ReportGataFiles(attempted, diag, warnAsError, stdlibDir);
 
     return (module, sourcemap, caps, diag);
 }
@@ -315,10 +315,6 @@ user {
 """;
 }
 
-// The GatOS gcc flag set. appa owns these - a .gconf carries none of them. This must
-// match the GatOS build.py exactly: kernel code uses the FPU freely (lazy save/restore
-// handles it), and SSE is disabled ONLY in the fixed set of files whose code runs from
-// interrupt context (where touching XMM would corrupt the interrupted thread's state).
 static class GatosFlags
 {
     public static readonly string[] Common =

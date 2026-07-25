@@ -48,7 +48,7 @@ static class Urls
 
 static class AppaVersion
 {
-    public const string Current = "1.7.5";
+    public const string Current = "1.7.7";
 }
 
 #endregion
@@ -161,7 +161,7 @@ static class Out
     const int MsgWidth = 34;
 
     public static void Step(string message, TimeSpan elapsed) =>
-        Console.WriteLine($"{Indent}{message.PadRight(MsgWidth)}{C.DIM}{Spin.Fmt(elapsed)}{C.NC}");
+        Console.WriteLine($"{Indent}{message,-MsgWidth}{C.DIM}{Spin.Fmt(elapsed)}{C.NC}");
 
     public static void Note(string message) => Console.WriteLine($"{Indent}{message}");
 

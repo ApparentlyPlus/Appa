@@ -111,6 +111,8 @@ internal static class Codes
     public const string MissingInterpolation   = "G080";
     public const string AssignOutsideCatch     = "G081";
     public const string CatchHandlerNoAssign   = "G082";
+    public const string IdentityPayloadComparison  = "G083";
+    public const string ImprecisePayloadComparison = "G084";
 }
 
 /// <summary>
@@ -138,8 +140,7 @@ internal static class Suggest
     }
 
     /// <summary>
-    /// Returns a one-element "did you mean 'X'?" hints array for Diagnostic's separate hints line, or
-    /// an empty array if typed has no close-enough match among candidates. Callers pass this to
+    /// A one-element "did you mean 'X'?" hints array, or empty if nothing is close enough. Goes to
     /// diag.Error's hints parameter, not the message - it renders on its own "= help:" line rather
     /// than appended to the error text.
     /// </summary>
@@ -194,8 +195,31 @@ internal sealed class DiagnosticBag(SourceSet sources)
     public int ErrorCount => _errCount;
     public int WarningCount => _warnCount;
 
+    // The generic instantiation currently being resolved, or null outside one. Set by the
+    // resolver as it walks a stamped instance's members.
+    private string? _instSc;
+    private readonly HashSet<(string Scope, string Code, string Message)> _instSeen = [];
+
+    /// <summary>
+    /// Marks diagnostics until disposal as coming from one generic instantiation, where the same
+    /// complaint is reported once: a stamped instance is a copy, so one bad type argument is one
+    /// mistake however many lines touch it. Errors only.
+    /// </summary>
+    public IDisposable InstanceScope(string? instance)
+    {
+        var previous = _instSc;
+        _instSc = instance;
+        return new ScopeReset(this, previous);
+    }
+
+    private sealed class ScopeReset(DiagnosticBag bag, string? previous) : IDisposable
+    {
+        public void Dispose() => bag._instSc = previous;
+    }
+
     public void Error(string code, string file, TextSpan span, string message, string[]? hints = null)
     {
+        if (_instSc is { } scope && !_instSeen.Add((scope, code, message))) return;
         _d.Add(new Diagnostic(Severity.Error, code, message, new Loc(file, span), hints ?? []));
         _errCount++;
     }
@@ -252,10 +276,6 @@ internal sealed class DiagnosticBag(SourceSet sources)
                 .Append(": ")
                 .Append(d.Message);
 
-            // Spanless diagnostics have no snippet or gutter to hang help lines off, but they
-            // still carry hints, and those hints used to be dropped on the floor here - which hit
-            // exactly the diagnostics that need them most (G019 missing intrinsic, G020 missing
-            // floor bind, G002 no entry point), since none of those point at a source location.
             for (int i = 0; i < d.Hints.Length; i++)
                 sb.AppendLine()
                     .Append("  ")

@@ -28,14 +28,14 @@ internal static class Cli
         else if (manifestArg != null)
             Log.Warn($"project argument '{manifestArg}' is ignored with {looseHint} (loose-file mode discovers nothing from a project)");
 
-        var unreadableEnvCandidates = new List<string>();
+        var unreadableEnvs = new List<string>();
         string? envPath = envOverride
-            ?? (manifest != null ? Pipeline.DiscoverEnv(manifest.Dir, unreadableEnvCandidates) : null);
+            ?? (manifest != null ? Pipeline.DiscoverEnv(manifest.Dir, unreadableEnvs) : null);
         string? entryPath = entryOverride ?? (manifest != null ? Pipeline.DiscoverEntry(manifest.Dir) : null);
         if (envPath == null)
             Cli.Fail("no environment found - mark one project file @environment, or pass --env",
-                 unreadableEnvCandidates.Count > 0
-                     ? $"could not parse {string.Join(", ", unreadableEnvCandidates)}; if the environment is declared there, fix the syntax error first"
+                 unreadableEnvs.Count > 0
+                     ? $"could not parse {string.Join(", ", unreadableEnvs)}; if the environment is declared there, fix the syntax error first"
                      : null);
         if (entryPath == null) Cli.Fail("no entry point - expected src/main.g, or pass --entry");
 

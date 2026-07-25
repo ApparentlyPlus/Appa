@@ -1,12 +1,5 @@
 namespace Appa;
 
-/// <summary>
-/// Capability inference pass that walks the call graph from all program entry points and records
-/// which OS capabilities the program requires. Results become -D macros so GatOS can drop
-/// subsystems the program never uses. MEM: any reachable new expression or call to the heap
-/// allocator (_env_alloc). INPUT: any reachable call to _env_read. THREADS: the module declares at
-/// least one process or thread. TIME: any reachable call to the time source (_env_time_ns).
-/// </summary>
 internal sealed class CapabilityScan(IrModule m) : IrWalker
 {
     public bool Mem;

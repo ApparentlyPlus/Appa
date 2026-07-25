@@ -3,11 +3,6 @@ namespace Appa;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
-/// <summary>
-/// Everything between a finished C emission and a bootable image: process spawning, capability
-/// resolution, cross-compilation, linking, ISO mastering, and the QEMU run. Split out of
-/// Program.cs so the CLI file is argument parsing and orchestration only.
-/// </summary>
 internal static class Toolchain
 {
 
@@ -148,7 +143,7 @@ internal static class Toolchain
             string kernelBin = Path.Combine(distDir, "kernel.bin");
             LinkKernel(objFiles, kernelBin, targetsDir);
 
-            string isoPath = MakeIso(kernelBin, isoDir, distDir, buildDir);
+            string isoPath = MakeIso(kernelBin, isoDir, distDir);
 
             string projBuildDir = Path.Combine(projectRoot, "build");
             Directory.CreateDirectory(projBuildDir);
@@ -273,7 +268,7 @@ internal static class Toolchain
         Spin.Done("Linked kernel.bin", sw.Elapsed);
     }
 
-    internal static string MakeIso(string kernelBin, string isoDir, string distDir, string buildDir)
+    internal static string MakeIso(string kernelBin, string isoDir, string distDir)
     {
         string bootDir = Path.Combine(isoDir, "boot");
         string uefiDir = Path.Combine(isoDir, "EFI", "BOOT");

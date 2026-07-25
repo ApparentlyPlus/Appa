@@ -37,14 +37,9 @@ internal static class Roles
         EnvDebug, EnvPanic, EnvProcCreate, EnvProcHide, EnvThreadSpawn, EnvRead, EnvAlloc, EnvTime
     ]);
 
-    // The floor's canonical C names. Unlike the ARC/stringify roles, an unbound env role isn't
-    // an error: the floor bind names are a fixed contract every environment implements (see the
-    // book, Ch. 23), and libgata binds them from Sys.g/Mem.g/Console.g/Time.g - none of which a
-    // program is obliged to import. A debug statement in a program that never imports Sys must
-    // still emit a call, so the role acts as an optional rename over a known default rather than
-    // as a required binding. Stated once here because the defaults were previously inlined at
-    // thirteen call sites, where env_time's default was already spelled inconsistently with its
-    // role name.
+    // The floor's canonical C names. Unlike the ARC roles an unbound env role isn't an error -
+    // it is an optional rename over a known default, since libgata binds these from files a
+    // program need not import. Listed once here; inlining them had already let env_time's drift.
     private static readonly Dictionary<string, string> FloorDefaults = new()
     {
         [EnvDebug]       = "_env_dbg",
@@ -198,11 +193,9 @@ internal sealed class SymbolTable
     }
 
     /// <summary>
-    /// Registers an operator overload on the named class. Every operator except 'as' has exactly one
-    /// declaration per (class, symbol) in a well-formed program (the caller is responsible for
-    /// rejecting duplicates); 'as' alone can have several, one per distinct return type, since it has
-    /// no parameter to distinguish overloads by. CNames are assigned later in AssignCNames, once every
-    /// overload for the bucket is known.
+    /// Registers an operator overload. Every operator but 'as' has one declaration per (class, symbol)
+    /// in a well-formed program, the caller rejecting duplicates; 'as' can have several. CNames are
+    /// assigned in AssignCNames, once the whole bucket is known.
     /// </summary>
     public void RegisterOperator(string cls, string op, TypeSpec returnType, List<Param> @params)
     {
@@ -380,10 +373,9 @@ internal sealed class SymbolTable
     }
 
     /// <summary>
-    /// The last registered overload of the given operator on the class, or null if not found. Every
-    /// operator except 'as' has at most one overload in a well-formed program, so this is the whole
-    /// answer for them; for 'as', callers that need to pick among several return-type overloads should
-    /// use OperatorOverloads instead.
+    /// The last registered overload of the given operator on the class, or null. Every operator but
+    /// 'as' has at most one in a well-formed program, so this is the whole answer; for 'as', callers
+    /// picking among several should use OperatorOverloads.
     /// </summary>
     public Symbol? LookupOperator(string cls, string op)
     {

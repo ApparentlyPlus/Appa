@@ -2,16 +2,11 @@ namespace Appa;
 
 using System.Text;
 
-/// <summary>
-/// Accumulates generated C text with indentation managed by the writer. Depth changes only through
-/// Block and Braces scopes, and every line of multi-line text is indented at the current depth so
-/// output can't be misindented by hand.
-/// </summary>
-sealed class CodeWriter
+internal sealed class CodeWriter
 {
-    readonly StringBuilder _sb = new();
-    int _depth;
-    const string Unit = "    ";
+    private readonly StringBuilder _sb = new();
+    private int _depth;
+    private const string Unit = "    ";
 
     /// <summary>
     /// Appends a line of text at the current indentation depth. Multi-line text is split and each line
@@ -32,9 +27,12 @@ sealed class CodeWriter
 
     public void Lines(params ReadOnlySpan<string> lines) { foreach (var l in lines) Line(l); }
 
-    public void Blank() => _sb.Append('\n');
+    public void Blank()
+    {
+        _sb.Append('\n');
+    }
 
-    void Indented(ReadOnlySpan<char> s)
+    private void Indented(ReadOnlySpan<char> s)
     {
         if (s.Length == 0) { _sb.Append('\n'); return; }
         if (_depth > 0) _sb.Append(' ', _depth * 4);
@@ -43,9 +41,15 @@ sealed class CodeWriter
 
     public Scope Block(string header, string closer = "}") { Line(header); _depth++; return new Scope(this, closer); }
 
-    public Scope Braces(string closer = "}") => Block("{", closer);
+    public Scope Braces(string closer = "}")
+    {
+        return Block("{", closer);
+    }
 
-    public override string ToString() => _sb.ToString();
+    public override string ToString()
+    {
+        return _sb.ToString();
+    }
 
     /// <summary>
     /// Disposable scope that restores indentation and writes the closing token on disposal.

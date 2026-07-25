@@ -10,10 +10,6 @@ internal sealed record EmitOutput(string SharedHeader, string KernelPreamble, st
 /// </summary>
 internal record OutputFile(string Name, string Content);
 
-/// <summary>
-/// Composes emitted sections into translation units. The realms a build emits come from the
-/// environment, never a command-line switch.
-/// </summary>
 internal static class Layout
 {
     /// <summary>
@@ -113,10 +109,9 @@ internal static class Layout
     }
 
     /// <summary>
-    /// Builds the userspace launcher that creates processes and spawns their threads. Process and
-    /// thread spawning use environment bindings, so porting the OS is an edit to env.*.g, never to
-    /// this file. The C names themselves are never hardcoded here - they come from whatever libgata's
-    /// @intrinsic(env_proc_create) etc. bind to.
+    /// Builds the userspace launcher that creates processes and spawns their threads through
+    /// environment bindings, so porting the OS is an edit to env.*.g and never to this file. No C name
+    /// is hardcoded here; they come from whatever @intrinsic binds.
     /// </summary>
     private static string Launcher(IReadOnlyList<IrProcess> procs, SymbolTable sym)
     {

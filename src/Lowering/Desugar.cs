@@ -1,10 +1,5 @@
 namespace Appa;
 
-/// <summary>
-/// Desugaring pass that rewrites high-level convenience nodes into ordinary calls so the emitter
-/// never special-cases them. Lowers string interpolation, switch, and match; after this pass the
-/// emitter sees only if/else chains.
-/// </summary>
 internal sealed class Desugar(SymbolTable sym, DiagnosticBag diag) : IrRewriter
 {
     private int _seq;
@@ -38,21 +33,42 @@ internal sealed class Desugar(SymbolTable sym, DiagnosticBag diag) : IrRewriter
         var vr = new IrVar(v, ms.Scrutinee.Type);
         stmts.Add(new IrDeclVar(v, ms.Scrutinee.Type, ms.Scrutinee));
 
+        bool closeLastArm = ms.Default == null && IsExhaustive(ms);
+
         IrStmt? chain = ms.Default;
         for (int i = ms.Cases.Count - 1; i >= 0; i--)
         {
             var c = ms.Cases[i];
-            IrExpr cond = new IrBinOp(BinOp.Eq,
-                new IrFieldLoad(vr, "__tag", IrType.Int), new IrLitInt(c.VariantIndex), IrType.Bool);
             var bodyStmts = new List<IrStmt>();
             foreach (var b in c.Binds)
                 bodyStmts.Add(new IrDeclVar(b.BindName, b.Type, new IrUnionField(vr, c.VariantIndex, b.FieldName, b.Type)));
             bodyStmts.AddRange(c.Body.Stmts);
+
+            if (closeLastArm && i == ms.Cases.Count - 1)
+            {
+                chain = new IrBlock(bodyStmts);
+                continue;
+            }
+
+            IrExpr cond = new IrBinOp(BinOp.Eq,
+                new IrFieldLoad(vr, "__tag", IrType.Int), new IrLitInt(c.VariantIndex), IrType.Bool);
             IrBlock? elseBlk = chain switch { null => null, IrBlock b2 => b2, var x => new IrBlock([x]) };
             chain = new IrIf(cond, new IrBlock(bodyStmts), elseBlk);
         }
         if (chain != null) stmts.Add(chain);
         return new IrBlock(stmts);
+    }
+
+    private bool IsExhaustive(IrMatch ms)
+    {
+        if (sym.UnionDef(ms.UnionT.Name) is not { } variants) return false;
+        if (ms.Cases.Count != variants.Count) return false;
+
+        var seen = new HashSet<int>(ms.Cases.Count);
+        foreach (var c in ms.Cases)
+            if (c.VariantIndex < 0 || c.VariantIndex >= variants.Count || !seen.Add(c.VariantIndex))
+                return false;
+        return true;
     }
 
     /// <summary>
@@ -83,12 +99,9 @@ internal sealed class Desugar(SymbolTable sym, DiagnosticBag diag) : IrRewriter
     }
 
     /// <summary>
-    /// Lowers an interpolated string. One part passes through and two parts fold into a single '+'
-    /// call, but three or more parts build through one StringBuilder instead of a concat chain - a
-    /// chain allocates (and copies into) a fresh String per fold, O(n^2) in the total length, where
-    /// the builder is one growable buffer plus one final String. The builder class is resolved through
-    /// @builtin(StringBuilder), never by name; if the active stdlib doesn't bind one (or lacks
-    /// Put/ToString), the concat chain remains as the fallback.
+    /// Lowers an interpolated string: one part passes through, two fold into a '+', three or more
+    /// we go through one StringBuilder so we don't copy a String on every fold. The builder
+    /// comes from @builtin(StringBuilder), with '+' as the fallback.
     /// </summary>
     private IrExpr LowerInterp(IrInterp ip)
     {

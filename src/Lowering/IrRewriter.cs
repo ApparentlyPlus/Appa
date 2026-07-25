@@ -398,9 +398,9 @@ internal abstract class IrRewriter
     }
 
     /// <summary>
-    /// CoW list map that applies <paramref name="f"/> to every element and returns the
-    /// original list unless some element was actually rewritten, in which case the prefix of
-    /// unchanged elements is cloned first.
+    /// Copy-on-write list map: applies <paramref name="f"/> to every element and returns the
+    /// original list unless something was actually rewritten, in which case the unchanged prefix is
+    /// cloned first.
     /// </summary>
     private static List<T> MapList<T>(List<T> xs, Func<T, T> f) where T : class
     {
@@ -509,10 +509,7 @@ internal abstract class IrRewriter
             var rewrittenVal = RewriteExpr(origVal);
             if (!ReferenceEquals(origVal, rewrittenVal))
             {
-                if (result == null)
-                {
-                    result = new Dictionary<string, IrExpr>(dict);
-                }
+                result ??= new Dictionary<string, IrExpr>(dict);
                 result[kv.Key] = rewrittenVal;
             }
         }
