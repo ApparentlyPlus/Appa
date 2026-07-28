@@ -3,13 +3,9 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Coverage for the lint-grade diagnostics: the warnings that flag code which compiles
-/// but almost certainly doesn't mean what it says (G070-G080), and the single
-/// undefined-behaviour error that is decidable from literals alone (G075).
-///
-/// Every warning here is paired with at least one negative case. A warning that can't
-/// be silenced by writing the code correctly is worse than no warning at all, so the
-/// "clean" assertions are the load-bearing half of this file.
+/// The lint-grade diagnostics: warnings for code that compiles but almost certainly doesn't mean
+/// what it says, plus the one UB error decidable from literals. Each is paired with a negative
+/// case, since an unsilenceable warning is worse than none.
 /// </summary>
 public class WarningDiagnosticsTests
 {
@@ -66,7 +62,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void SiblingScopesAndSameScopeRedeclarationAreNotShadowing()
+    public void SiblingScopesSilent()
     {
         AssertNoWarn(Codes.ShadowedVariable,
             "kernel { entry func Main() { { let x = 1; let a = x; } { let x = 2; let b = x; } } }");
@@ -90,7 +86,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void FieldSelfAssignmentIsDistinguishedFromParameterAssignment()
+    public void FieldSelfAssignDiffersFromParam()
     {
         AssertWarns(Codes.SelfAssignment,
             "class C { int n; public void func M() { self.n = self.n; } } " +
@@ -101,7 +97,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void IndexSelfAssignmentRequiresLiteralIndices()
+    public void IndexSelfAssignNeedsLiterals()
     {
         AssertNoWarn(Codes.SelfAssignment,
             "kernel { entry func Main() { let int[4] a; let i = 0; let j = 1; a[i] = a[j]; } }");
@@ -121,7 +117,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void ComparisonStatementHintsAtAssignment()
+    public void ComparisonStatementHintsAssign()
     {
         var d = AssertWarns(Codes.NoEffect,
             "kernel { entry func Main() { let a = 1; let b = 2; a == b; } }");
@@ -168,7 +164,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void SelfComparisonWarnsIncludingInLoops()
+    public void SelfComparisonWarnsInLoops()
     {
         AssertWarns(Codes.SelfComparison,
             "kernel { entry func Main() { let a = 1; if (a == a) { let b = 1; let c = b; } } }");
@@ -210,13 +206,13 @@ public class WarningDiagnosticsTests
     [Theory]
     [InlineData("kernel { entry func Main() { let a = 1; let b = a / 0; } }")]
     [InlineData("kernel { entry func Main() { let a = 1; let b = a % 0; } }")]
-    public void IntegerDivisionByLiteralZeroIsAnError(string src)
+    public void DivisionByZeroErrors(string src)
     {
         AssertError(Codes.DivisionByZero, src);
     }
 
     [Fact]
-    public void FloatAndVariableDivisorsAreNotReported()
+    public void FloatDivisorsSilent()
     {
         AssertNoWarn(Codes.DivisionByZero,
             "kernel { entry func Main() { let double a = 1.0; let b = a / 0.0; } }");
@@ -238,7 +234,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void UnderscorePrefixOptsOutOfUnusedWarnings()
+    public void UnderscoreOptsOut()
     {
         AssertNoWarn(Codes.UnusedParameter,
             "int func F(int a, int _b) { return a; } " +
@@ -248,7 +244,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void NativeBodiesSuppressUnusedParameterWarnings()
+    public void NativeBodiesSuppressUnusedParams()
     {
         AssertNoWarn(Codes.UnusedParameter,
             "int func F(int a) native { return 0; } " +
@@ -278,7 +274,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void NeededDefaultIsSilentAndMissingOneStaysAnError()
+    public void NeededDefaultIsSilent()
     {
         AssertNoWarn(Codes.UnreachableCase,
             "union U { A(int x), B(int y) } " +
@@ -303,7 +299,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void ShiftCountBoundFollowsOperandWidth()
+    public void ShiftBoundFollowsOperandWidth()
     {
         AssertNoWarn(Codes.BadShiftCount,
             "kernel { entry func Main() { let int64 a = 1; let b = a << 32; } }");
@@ -318,7 +314,7 @@ public class WarningDiagnosticsTests
     #region G080 string that looks interpolated
 
     [Fact]
-    public void PlainStringNamingAnInScopeVariableWarns()
+    public void PlainStringWithVarNameWarns()
     {
         var d = AssertWarns(Codes.MissingInterpolation,
             "kernel { entry func Main() { let count = 1; let s = \"n={count}\"; let t = s; } }");
@@ -326,7 +322,7 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void BracesThatCannotBeInterpolationAreSilent()
+    public void NonInterpBracesSilent()
     {
         AssertNoWarn(Codes.MissingInterpolation,
             "kernel { entry func Main() { let s = \"{notAVariable}\"; let t = s; } }");
@@ -341,7 +337,7 @@ public class WarningDiagnosticsTests
     #region Hint rendering
 
     [Fact]
-    public void HintsRenderOnTheirOwnLinesBelowTheCaret()
+    public void HintsRenderBelowTheCaret()
     {
         var (diag, _) = SingleFileCompile.Check(
             "kernel { entry func Main() { let a = 1; let b = a / 0; } }");
@@ -379,8 +375,8 @@ public class WarningDiagnosticsTests
     #region Regression guard
 
     /// <summary>
-    /// Collects every static-call target in a module, so a call can be checked against the
-    /// set of symbols the module actually defines.
+    /// Collects every static-call target in a module, so a call can be checked against the set of
+    /// symbols the module actually defines.
     /// </summary>
     private sealed class CallTargetCollector : IrWalker
     {
@@ -393,18 +389,10 @@ public class WarningDiagnosticsTests
         }
     }
 
-    /// <summary>
-    /// Calling a *private* generic function must emit a call to the symbol the instantiation is
-    /// actually defined under. The call site mangles the instantiation itself, while the body is
-    /// emitted later by the generic drain through the private-free-function mangling; when those
-    /// two disagreed the call named a symbol nothing defined, Dce then dropped the definition as
-    /// unreferenced, and the emitted C failed to link. Public generics never had the problem,
-    /// so both are checked here.
-    /// </summary>
     [Theory]
     [InlineData("private")]
     [InlineData("public")]
-    public void GenericInstantiationsAreCalledUnderTheNameTheyAreDefinedAs(string vis)
+    public void InstancesUseOwnName(string vis)
     {
         var (diag, module) = SingleFileCompile.Check(
             $"{vis} T func G[T](T a) {{ return a; }} " +
@@ -423,10 +411,169 @@ public class WarningDiagnosticsTests
     }
 
     [Fact]
-    public void ArcReleaseOfAnUnmanagedValueIsNotAPointlessStatement()
+    public void UnmanagedReleaseHasEffect()
     {
         AssertNoWarn(Codes.NoEffect,
             "kernel { entry func Main() { unsafe { let int x = 1; release(x); } } }");
+    }
+
+    #endregion
+
+    #region Union comparison hazards
+
+    // Union equality is generated, so what it does to each payload is invisible at the
+    // comparison. These two say so where it won't mean "holds the same value". Both are paired
+    // with a negative case, since an unsilenceable warning is worse than none.
+
+    private const string PlainClass = "class Plain { public int n; } ";
+    private const string ValuedClass =
+        "class Valued { public int n; public operator bool func ==(Valued o) { return self.n == o.n; } } ";
+
+    [Fact]
+    public void UncomparableClassPayloadWarns()
+    {
+        var w = AssertWarns(Codes.IdentityPayloadComparison,
+            PlainClass + "union U { P(Plain p), K(int n) } " +
+            "kernel { entry func Main() { let bool b = U.K(1) == U.K(2); } }");
+
+        Assert.Contains("'U'", w.Message);
+        Assert.Contains("'P.p'", w.Message);
+        Assert.Contains("identity", w.Message);
+        Assert.Contains(w.Hints, h => h.Contains("'=='"));
+    }
+
+    [Fact]
+    public void ClassPayloadWithEqualitySilent()
+    {
+        AssertNoWarn(Codes.IdentityPayloadComparison,
+            ValuedClass + "union U { V(Valued v), K(int n) } " +
+            "kernel { entry func Main() { let bool b = U.K(1) == U.K(2); } }");
+    }
+
+    [Fact]
+    public void GenericPayloadSilent()
+    {
+        AssertNoWarn(Codes.IdentityPayloadComparison,
+            "class Crate[T] { public T item; } union U { K(Crate[int] c), N(int n) } " +
+            "kernel { entry func Main() { let bool b = U.N(1) == U.N(2); } }");
+    }
+
+    [Fact]
+    public void OrdinaryPayloadWarnsBesideExempt()
+    {
+        var w = AssertWarns(Codes.IdentityPayloadComparison,
+            PlainClass + "class Crate[T] { public T item; } " +
+            "union U { K(Crate[int] c), P(Plain p), N(int n) } " +
+            "kernel { entry func Main() { let bool b = U.N(1) == U.N(2); } }");
+
+        Assert.Contains("'P.p'", w.Message);
+        Assert.DoesNotContain("Crate", w.Message);
+    }
+
+    [Fact]
+    public void NoClassPayloadSilent()
+    {
+        AssertNoWarn(Codes.IdentityPayloadComparison,
+            "union U { A(int n), B([2]int a), C } " +
+            "kernel { entry func Main() { let bool b = U.C() == U.A(1); } }");
+    }
+
+    [Fact]
+    public void UncomparedUnionSilent()
+    {
+        AssertNoWarn(Codes.IdentityPayloadComparison,
+            PlainClass + "union U { P(Plain p), K(int n) } " +
+            "kernel { entry func Main() { let U u = U.K(1); } }");
+    }
+
+    [Fact]
+    public void FloatPayloadWarns()
+    {
+        var w = AssertWarns(Codes.ImprecisePayloadComparison,
+            "union U { F(float f), K(int n) } " +
+            "kernel { entry func Main() { let bool b = U.K(1) == U.K(2); } }");
+
+        Assert.Contains("'F.f'", w.Message);
+        Assert.Contains("floating-point", w.Message);
+    }
+
+    [Fact]
+    public void IntegerPayloadSilent()
+    {
+        AssertNoWarn(Codes.ImprecisePayloadComparison,
+            "union U { A(int n), B(int64 m), C } " +
+            "kernel { entry func Main() { let bool b = U.C() == U.A(1); } }");
+    }
+
+    [Fact]
+    public void NestedHazardsNameOwner()
+    {
+        var w = AssertWarns(Codes.IdentityPayloadComparison,
+            PlainClass + "union Inner { P(Plain p), K(int n) } union Outer { W(Inner i), J(int n) } " +
+            "kernel { entry func Main() { let bool b = Outer.J(1) == Outer.J(2); } }");
+
+        Assert.Contains("'Outer'", w.Message);
+        Assert.Contains("'Inner.P.p'", w.Message);
+    }
+
+    [Fact]
+    public void HazardWalkTerminates()
+    {
+        var w = AssertWarns(Codes.IdentityPayloadComparison,
+            PlainClass + "union Leaf { P(Plain p), K(int n) } " +
+            "union Mid { A(Leaf l), B(Leaf l2), C(int n) } " +
+            "union Top { X(Mid m), Y(Leaf l), Z(int n) } " +
+            "kernel { entry func Main() { let bool b = Top.Z(1) == Top.Z(2); } }");
+
+        Assert.Contains("'Top'", w.Message);
+    }
+
+    [Fact]
+    public void NotEqualsWarnsToo()
+    {
+        AssertWarns(Codes.IdentityPayloadComparison,
+            PlainClass + "union U { P(Plain p), K(int n) } " +
+            "kernel { entry func Main() { let bool b = U.K(1) != U.K(2); } }");
+    }
+
+    #endregion
+
+    #region Union comparisons keep the existing lint coverage
+
+    // Making unions comparable moved their '==' off IrBinOp onto a call, so every lint matching
+    // IrBinOp silently stopped seeing them - and a warning that stops firing breaks no test.
+    // These pin the parity: what is said about 'i == i' must be said about 'u == u'.
+
+    private const string SmallUnion = "union U { A(int n), B } ";
+
+    [Fact]
+    public void SelfUnionComparisonWarns()
+    {
+        AssertWarns(Codes.SelfComparison,
+            SmallUnion + "kernel { entry func Main() { let U u = U.B(); if (u == u) { } } }");
+    }
+
+    [Fact]
+    public void SelfUnionNotEqualsWarns()
+    {
+        AssertWarns(Codes.SelfComparison,
+            SmallUnion + "kernel { entry func Main() { let U u = U.B(); if (u != u) { } } }");
+    }
+
+    [Fact]
+    public void TwoUnionsNotSelfComparison()
+    {
+        AssertNoWarn(Codes.SelfComparison,
+            SmallUnion + "kernel { entry func Main() { let U u = U.B(); let U v = U.A(1); if (u == v) { } } }");
+    }
+
+    [Fact]
+    public void UnionComparisonStatementHintsAssign()
+    {
+        var w = AssertWarns(Codes.NoEffect,
+            SmallUnion + "kernel { entry func Main() { let U u = U.B(); let U v = U.A(1); u == v; } }");
+
+        Assert.Contains(w.Hints, h => h.Contains("use '=' to assign"));
     }
 
     #endregion

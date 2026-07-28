@@ -3,16 +3,14 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Parser coverage for the 'as' conversion operator: 'operator Target func as(Source s)'.
-/// 'as' is always a one-parameter static factory (converting its parameter to self); arity
-/// itself is a semantic concern (see AsOperatorSemanticTests), but this covers that the 'as'
-/// keyword is accepted at all as an operator symbol, and that its declaration shape parses like
-/// any other operator's.
+/// Parser coverage for 'operator Target func as(Source s)'. Arity is a semantic concern (see
+/// AsOperatorSemanticTests). This covers that 'as' is accepted as an operator symbol at all, and
+/// that its declaration parses like any other operator's.
 /// </summary>
 public class AsOperatorParserTests
 {
     [Fact]
-    public void AsOperatorParsesWithParameterAndReturnType()
+    public void ParsesParamAndReturn()
     {
         var prog = SingleFileCompile.Parse("""
             class Wrapper {
@@ -29,7 +27,7 @@ public class AsOperatorParserTests
     }
 
     [Fact]
-    public void AsOperatorAcceptsClassParameterType()
+    public void AcceptsClassParam()
     {
         var prog = SingleFileCompile.Parse("""
             class Box { int v; }
@@ -45,7 +43,7 @@ public class AsOperatorParserTests
     }
 
     [Fact]
-    public void AsOperatorReturnTypeIsOptionalInGrammar()
+    public void ReturnTypeOptional()
     {
         var prog = SingleFileCompile.Parse("""
             class Wrapper {
@@ -60,7 +58,7 @@ public class AsOperatorParserTests
     }
 
     [Fact]
-    public void MultipleAsOperatorsParseAsSeparateMembers()
+    public void MultipleStaySeparate()
     {
         var prog = SingleFileCompile.Parse("""
             class Wrapper {
@@ -77,7 +75,7 @@ public class AsOperatorParserTests
     }
 
     [Fact]
-    public void AsIsRecognizedAsAnOperatorKeywordNotAnIdentifier()
+    public void LexesAsKeyword()
     {
         var prog = SingleFileCompile.Parse("""
             class Wrapper {

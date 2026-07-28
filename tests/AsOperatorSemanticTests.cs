@@ -3,15 +3,9 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Semantic and codegen coverage for the 'as' conversion operator - user-defined explicit
-/// conversions, invoked with the same 'value as Target' syntax as built-in casts.
-///
-/// 'as' has exactly one shape: a static factory declared on the class being converted TO,
-/// converting its one parameter to self ('public operator func as(char c) -> String', String's
-/// equivalent of a FromChar factory). Only a class can declare it, and it only ever converts
-/// INTO itself - never out of itself to a primitive. That direction (class -> primitive) has
-/// no 'as' path at all; it's a named method's job instead (e.g. 'int func ToInt()'), since a
-/// primitive can never declare a conversion of its own to fall back to.
+/// Semantic and codegen coverage for 'as' - user-defined explicit conversions written like a
+/// built-in cast. Always a static factory on the class converted TO, so it only ever converts INTO
+/// itself; the other direction is a named method's job.
 /// </summary>
 public class AsOperatorSemanticTests
 {
@@ -78,7 +72,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void MultipleOverloadsDistinguishedByParameterTypeAreEachSelectable()
+    public void OverloadsSelectByParam()
     {
         AssertClean("""
             class Box { public int v; }
@@ -97,7 +91,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void SelfConversionOperatorIsLegalButUnreachable()
+    public void SelfConversionUnused()
     {
         AssertClean("""
             class Box {
@@ -112,7 +106,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void GenericClassAsOperatorMonomorphizesPerInstantiation()
+    public void GenericMonomorphizes()
     {
         AssertClean("""
             class Box[T] {
@@ -126,7 +120,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void ClassSourceUsesDestinationDeclaredConversion()
+    public void SourceUsesDestinationAs()
     {
         AssertClean("""
             class Box { public int v; }
@@ -160,7 +154,7 @@ public class AsOperatorSemanticTests
     #region Error programs
 
     [Fact]
-    public void AsOperatorWithZeroParametersIsRejected()
+    public void NoParamsRejected()
     {
         AssertError(Codes.WrongArgCount, """
             class Box {
@@ -171,7 +165,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void AsOperatorWithTwoParametersIsRejected()
+    public void TwoParamsRejected()
     {
         AssertError(Codes.WrongArgCount, """
             class Box {
@@ -182,7 +176,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void DuplicateAsOverloadForSameSourceIsRejected()
+    public void DuplicateOverloadRejected()
     {
         AssertError(Codes.DuplicateName, """
             class Wrapper {
@@ -194,7 +188,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void DuplicateRegularOperatorIsRejected()
+    public void DuplicateOperatorRejected()
     {
         AssertError(Codes.DuplicateName, """
             class Box {
@@ -217,7 +211,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void CastWithNoMatchingAsOperatorIsStillRejected()
+    public void CastWithoutAsRejected()
     {
         AssertError(Codes.InvalidCast, """
             class Box { int v; }
@@ -230,7 +224,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void AsOnDestinationForAnUnrelatedSourceDoesNotApply()
+    public void UnrelatedSourceIgnored()
     {
         AssertError(Codes.InvalidCast, """
             class Box { int v; }
@@ -247,7 +241,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void PrimitiveSourceWithNoMatchingAsOperatorIsStillRejected()
+    public void PrimitiveWithoutAsRejected()
     {
         AssertError(Codes.InvalidCast, """
             class Wrapper { int v; }
@@ -258,7 +252,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void ClassToPrimitiveConversionIsAlwaysRejected()
+    public void ClassToPrimitiveRejected()
     {
         AssertError(Codes.InvalidCast, """
             class Box { int v; func _init(int v) { self.v = v; } }
@@ -270,7 +264,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void ClassToPrimitiveRejectionHasAGuidingHint()
+    public void ClassToPrimitiveHint()
     {
         var (diag, _) = SingleFileCompile.Check("""
             class Box { int v; func _init(int v) { self.v = v; } }
@@ -289,8 +283,8 @@ public class AsOperatorSemanticTests
 
     /// <summary>
     /// Finds the entry function's body statements among the module's free functions - 'kernel {
-    /// entry func Main() { ... } }' lowers to a free function with IsEntry set, not a class
-    /// member, so this is where 'let' statements inside Main live in the IR.
+    /// entry func Main() { ... } }' lowers to a free function with IsEntry set, not a class member,
+    /// so this is where 'let' statements inside Main live in the IR.
     /// </summary>
     private static IReadOnlyList<IrStmt> EntryBody(IrModule module)
     {
@@ -299,8 +293,8 @@ public class AsOperatorSemanticTests
     }
 
     /// <summary>
-    /// Finds the initializer expression of the 'let <name> = ...' declaration with the given
-    /// name inside the given statement list.
+    /// Finds the initializer of the 'let name = ...' declaration with the given name in the given
+    /// statement list.
     /// </summary>
     private static IrExpr DeclInit(IReadOnlyList<IrStmt> stmts, string name)
     {
@@ -310,7 +304,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void AsCastResolvesToOperatorCallNotRawCast()
+    public void CastResolvesToCall()
     {
         var (diag, module) = SingleFileCompile.Check("""
             class Wrapper {
@@ -330,7 +324,7 @@ public class AsOperatorSemanticTests
     }
 
     [Fact]
-    public void OverloadedAsOperatorsGetDistinctCNames()
+    public void OverloadsGetDistinctNames()
     {
         var (diag, module) = SingleFileCompile.Check("""
             class Wrapper {

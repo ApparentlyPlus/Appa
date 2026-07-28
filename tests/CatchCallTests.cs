@@ -3,12 +3,9 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Coverage for `f() catch { ... assign v; }` - handling a throwing call in place instead of
-/// through a try block, so the value it produces stays in the enclosing scope.
-///
-/// The emitted-C assertions here pin the shape the ARC pass produces, because that shape is the
-/// feature: a declaration in the *enclosing* block plus a two-armed branch. A try block would
-/// have put the declaration inside braces, which is exactly what this construct exists to avoid.
+/// Coverage for `f() catch { ... assign v; }` - handling a throwing call in place so its value
+/// stays in the enclosing scope. The emitted-C assertions pin the shape the ARC pass produces,
+/// because that shape is the feature a try block wouldn't give.
 /// </summary>
 public class CatchCallTests
 {
@@ -39,14 +36,14 @@ public class CatchCallTests
     #region Accepted forms
 
     [Fact]
-    public void CatchHandlerSatisfiesTheThrowsRule()
+    public void SatisfiesThrowsRule()
     {
         AssertClean(Throwing +
             "kernel { entry func Main() { let int a = P(1) catch { assign 0; }; } }");
     }
 
     [Fact]
-    public void DeclarationStaysInTheEnclosingScope()
+    public void DeclStaysOuter()
     {
         AssertClean(Throwing +
             """
@@ -85,7 +82,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void BranchingHandlerAssigningOnEveryPathIsAccepted()
+    public void EveryPathAssigns()
     {
         AssertClean(Throwing +
             """
@@ -137,7 +134,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void HandlerAssigningOnOnlyOnePathIsRejected()
+    public void MissingPathRejected()
     {
         AssertError(Codes.CatchHandlerNoAssign, Throwing +
             """
@@ -155,7 +152,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void AssignInStatementPositionIsRejected()
+    public void AssignAsStatementRejected()
     {
         AssertError(Codes.AssignOutsideCatch, Throwing +
             "kernel { entry func Main() { P(1) catch { assign 3; }; } }");
@@ -186,7 +183,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void CatchDoesNotCoverThrowingArguments()
+    public void ArgumentsNotCovered()
     {
         AssertError(Codes.ThrowsOutsideTry, Throwing +
             """
@@ -195,12 +192,6 @@ public class CatchCallTests
             """);
     }
 
-    /// <summary>
-    /// A field initializer is spliced into the generated allocator, which has nowhere to put a
-    /// failure branch. A bare throwing call there is already rejected by the handled-context
-    /// check; a `catch` satisfies that check by design, so this position needs its own guard or
-    /// the node reaches the emitter with no diagnostic at all.
-    /// </summary>
     [Fact]
     public void FieldInitRejected()
     {
@@ -212,13 +203,13 @@ public class CatchCallTests
     [Theory]
     [InlineData("class B { int v; func _init(int x) { self.v = x; } }\nkernel { entry func Main() { let B b = new B(P(1) catch { assign 0; }); } }")]
     [InlineData("class L { public void func Add(int x) { } }\nkernel { entry func Main() { let L l = new L { P(1) catch { assign 0; } }; } }")]
-    public void CatchNestedInsideALargerExpressionIsRejected(string body)
+    public void NestedCatchRejected(string body)
     {
         AssertError(Codes.ThrowsOutsideTry, Throwing + body);
     }
 
     [Fact]
-    public void BreakInsideALoopInTheHandlerDoesNotCountAsLeaving()
+    public void BreakStaysInHandlerLoop()
     {
         AssertError(Codes.CatchHandlerNoAssign, Throwing +
             "kernel { entry func Main() { let int v = P(1) catch { while (true) { break; } }; } }");
@@ -229,19 +220,13 @@ public class CatchCallTests
     [InlineData("unsafe { let int v = P(1) catch { assign 9; }; }")]
     [InlineData("{ let int v = P(1) catch { assign 9; }; }")]
     [InlineData("try { let int v = P(1) catch { assign 9; }; } catch { }")]
-    public void CatchWorksInEveryStatementPosition(string body)
+    public void WorksEverywhere(string body)
     {
         AssertClean(Throwing + "kernel { entry func Main() { " + body + " } }");
     }
 
-    /// <summary>
-    /// A handler is an ordinary block sitting inside an expression, and generic instantiation
-    /// substitutes the AST by hand, node kind by node kind. Without an explicit case the handler
-    /// falls through the substituter's default and a type parameter used inside it survives into
-    /// the stamped copy unreplaced - which fails as "unknown type 'T'" at the instantiation.
-    /// </summary>
     [Fact]
-    public void TypeParametersAreSubstitutedInsideAHandler()
+    public void TypeParamsSubstitute()
     {
         AssertClean(Throwing +
             """
@@ -254,7 +239,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void TypeParametersAreSubstitutedInsideAGenericClassMethodHandler()
+    public void TypeParamsSubstituteInMethod()
     {
         AssertClean(Throwing +
             """
@@ -271,7 +256,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void CatchWorksInMethodAndOperatorBodies()
+    public void WorksInMembers()
     {
         AssertClean(Throwing +
             """
@@ -305,7 +290,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void LowersToDeclarationThenBranchInTheEnclosingBlock()
+    public void LowersToDeclThenBranch()
     {
         var body = LoweredMain(Throwing +
             "kernel { entry func Main() { let int a = P(1) catch { assign 0; }; let int b = a; } }");
@@ -331,7 +316,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void AssignLowersToAStoreIntoTheDeclaration()
+    public void AssignStoresIntoDecl()
     {
         var body = LoweredMain(Throwing +
             "kernel { entry func Main() { let int a = P(1) catch { assign 9; }; } }");
@@ -343,7 +328,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void ManagedTargetIsDeclaredWithoutAnInitializer()
+    public void ManagedTargetUninitialized()
     {
         var body = LoweredMain(
             """
@@ -359,7 +344,7 @@ public class CatchCallTests
     }
 
     [Fact]
-    public void DiscardedManagedResultIsReleasedOnTheSuccessArmOnly()
+    public void DiscardedResultReleases()
     {
         var body = LoweredMain(
             """

@@ -4,17 +4,9 @@ using System.Diagnostics;
 using System.Text;
 
 /// <summary>
-/// Grammar-directed fuzzer: generates random but *valid* Gata programs and checks that each
-/// one survives the whole compiler and emits C the host compiler accepts.
-///
-/// This complements the token-soup fuzzer in TortureTests, which is good at parser states and
-/// almost never produces a program that type-checks -- so it never reaches lowering, ARC, or
-/// the emitter at all. Building from the grammar instead means every generated program gets
-/// all the way through, and the random nesting reaches statement and expression combinations
-/// no hand-written case would think to write: a defer inside a match arm inside a catch
-/// handler inside a loop, and so on.
-///
-/// Seeds are fixed, so a failure is always reproducible from the seed in the message.
+/// Generates random but *valid* Gata programs and checks each survives the whole compiler and emits
+/// C gcc accepts. Complements TortureTests' token soup, which rarely type-checks and so never
+/// reaches lowering, ARC or the emitter. Seeds are fixed.
 /// </summary>
 public class GrammarFuzzTests
 {
@@ -26,8 +18,8 @@ public class GrammarFuzzTests
     private const int Seeds = 300;
 
     /// <summary>
-    /// A stand-in environment, matching EmittedCCompilesTests: corpus programs import no
-    /// libgata, so nothing declares a realm or binds the ARC roles.
+    /// A stand-in environment, matching EmittedCCompilesTests: corpus programs import no libgata,
+    /// so nothing declares a realm or binds the ARC roles.
     /// </summary>
     private const string StubEnvironment = """
         @preamble(kernel) native {
@@ -41,9 +33,9 @@ public class GrammarFuzzTests
         """;
 
     /// <summary>
-    /// The fixed preamble every generated program shares: the declarations its random body
-    /// draws on. Having them constant means a generated body is always well-scoped, so any
-    /// diagnostic is about the shape we fuzzed instead of bailing on an undefined identifier.
+    /// The fixed preamble every generated program shares: the declarations its random body draws
+    /// on. Having them constant means a generated body is always well-scoped, so any diagnostic is
+    /// about the shape we fuzzed instead of bailing on an undefined identifier.
     /// </summary>
     private const string Scaffold = """
         @intrinsic(obj_header)
@@ -86,7 +78,9 @@ public class GrammarFuzzTests
 
         private string Pick(params string[] xs) => xs[_r.Next(xs.Length)];
 
-        /// <summary>Builds a defer whose body knows it is inside one.</summary>
+        /// <summary>
+        /// Builds a defer whose body knows it is inside one.
+        /// </summary>
         private string Defer()
         {
             bool prev = _inDefer;
@@ -95,7 +89,9 @@ public class GrammarFuzzTests
             finally { _inDefer = prev; }
         }
 
-        /// <summary>Builds a random expression, bottoming out at a leaf past the depth cap.</summary>
+        /// <summary>
+        /// Builds a random expression, bottoming out at a leaf past the depth cap.
+        /// </summary>
         public string Expr()
         {
             if (_depth > 6) return Pick("1", "i", "n", "arr[0]", "obj.n", "Two(1)");
@@ -127,7 +123,9 @@ public class GrammarFuzzTests
             finally { _depth--; }
         }
 
-        /// <summary>Builds a random statement, bottoming out at an assignment past the depth cap.</summary>
+        /// <summary>
+        /// Builds a random statement, bottoming out at an assignment past the depth cap.
+        /// </summary>
         public string Stmt()
         {
             if (_depth > 5) return $"n = {Expr()};";
@@ -161,7 +159,9 @@ public class GrammarFuzzTests
         }
     }
 
-    /// <summary>Assembles one complete program from a seed.</summary>
+    /// <summary>
+    /// Assembles one complete program from a seed.
+    /// </summary>
     private static string Generate(int seed)
     {
         var gen = new Generator(seed);
@@ -180,7 +180,9 @@ public class GrammarFuzzTests
             """ + body + "} }\n";
     }
 
-    /// <summary>Locates a usable host C compiler, or null.</summary>
+    /// <summary>
+    /// Locates a usable host C compiler, or null.
+    /// </summary>
     private static string? FindCompiler()
     {
         foreach (var exe in (string[])["cc", "gcc", "clang"])
@@ -202,90 +204,89 @@ public class GrammarFuzzTests
     public void FuzzedProgramsCompile()
     {
         var cc = FindCompiler();
-        var work = Directory.CreateTempSubdirectory("appa-gfuzz-").FullName;
+        using var work = TempDir.Create("appa-gfuzz-");
         var failures = new List<string>();
         int accepted = 0;
 
-        try
+        for (int seed = 1; seed <= Seeds; seed++)
         {
-            for (int seed = 1; seed <= Seeds; seed++)
+            var src = Generate(seed);
+
+            DiagnosticBag diag;
+            IrModule module;
+            try
             {
-                var src = Generate(seed);
+                var sources = new SourceSet();
+                sources.Add("<fuzz>", src);
+                diag = new DiagnosticBag(sources);
 
-                DiagnosticBag diag;
-                IrModule module;
-                try
+                Program prog;
+                try { prog = SingleFileCompile.Parse(src); }
+                catch (ParseException ex)
                 {
-                    var sources = new SourceSet();
-                    sources.Add("<fuzz>", src);
-                    diag = new DiagnosticBag(sources);
-
-                    Program prog;
-                    try { prog = SingleFileCompile.Parse(src); }
-                    catch (ParseException ex)
-                    {
-                        // The generator only builds valid syntax, so this is a parser bug.
-                        failures.Add($"[seed {seed}] parse failed: {ex.Message}\n{src}");
-                        continue;
-                    }
-
-                    var programs = new List<(string path, Program prog)> { ("<fuzz>", prog) };
-                    var visible = new Dictionary<string, HashSet<string>> { ["<fuzz>"] = ["<fuzz>"] };
-                    var (m, _, _) = Pipeline.BuildModule(programs, visible, Mode.Debug, diag);
-                    Pipeline.ValidateIntrinsics(m, diag);
-                    Pipeline.ValidateStructure(programs, null, diag);
-                    if (diag.HasErrors)
-                    {
-                        var errs = diag.All.Where(d => d.Severity == Severity.Error)
-                                           .Select(d => $"{d.Code} {d.Message}");
-                        failures.Add($"[seed {seed}] rejected a valid program: {string.Join("; ", errs)}\n{src}");
-                        continue;
-                    }
-                    module = m;
-                }
-                catch (Exception ex)
-                {
-                    failures.Add($"[seed {seed}] front end threw: {ex.GetType().Name}: {ex.Message}\n{src}");
+                    // The generator only builds valid syntax, so this is a parser bug.
+                    failures.Add($"[seed {seed}] parse failed: {ex.Message}\n{src}");
                     continue;
                 }
 
-                IReadOnlyList<OutputFile> files;
-                try { files = Layout.Compose(new Emitter(module, diag).Build(), module.Symbols); }
-                catch (Exception ex)
+                var programs = new List<(string path, Program prog)> { ("<fuzz>", prog) };
+                var visible = new Dictionary<string, HashSet<string>> { ["<fuzz>"] = ["<fuzz>"] };
+                var (m, _, _) = Pipeline.BuildModule(programs, visible, Mode.Debug, diag);
+                Pipeline.ValidateIntrinsics(m, diag);
+                Pipeline.ValidateStructure(programs, null, diag);
+                if (diag.HasErrors)
                 {
-                    failures.Add($"[seed {seed}] emitter threw: {ex.GetType().Name}: {ex.Message}\n{src}");
+                    var errs = diag.All.Where(d => d.Severity == Severity.Error)
+                                       .Select(d => $"{d.Code} {d.Message}");
+                    failures.Add($"[seed {seed}] rejected a valid program: {string.Join("; ", errs)}\n{src}");
                     continue;
                 }
-                accepted++;
-                if (cc == null) continue;
-
-                var dir = Path.Combine(work, "s" + seed);
-                Directory.CreateDirectory(dir);
-                foreach (var f in files) File.WriteAllText(Path.Combine(dir, f.Name), f.Content);
-
-                foreach (var unit in files.Where(f => f.Name.EndsWith(".c", StringComparison.Ordinal)))
-                {
-                    var psi = new ProcessStartInfo(cc, $"-fsyntax-only -std=c11 -I. {unit.Name}")
-                    { WorkingDirectory = dir, RedirectStandardError = true, UseShellExecute = false };
-                    using var p = Process.Start(psi)!;
-                    var err = p.StandardError.ReadToEnd();
-                    p.WaitForExit();
-                    if (p.ExitCode == 0) continue;
-
-                    var first = err.Split('\n').FirstOrDefault(l => l.Contains(": error:", StringComparison.Ordinal)) ?? err;
-                    failures.Add($"[seed {seed}] emitted invalid C: {first.Trim()}\n{src}");
-                }
+                module = m;
             }
-        }
-        finally
-        {
-            try { Directory.Delete(work, recursive: true); } catch { /* best effort */ }
+            catch (Exception ex)
+            {
+                failures.Add($"[seed {seed}] front end threw: {ex.GetType().Name}: {ex.Message}\n{src}");
+                continue;
+            }
+
+            IReadOnlyList<OutputFile> files;
+            try { files = Layout.Compose(new Emitter(module, diag).Build(), module.Symbols); }
+            catch (Exception ex)
+            {
+                failures.Add($"[seed {seed}] emitter threw: {ex.GetType().Name}: {ex.Message}\n{src}");
+                continue;
+            }
+            accepted++;
+            if (cc == null) continue;
+
+            var dir = work.Combine("s" + seed);
+            Directory.CreateDirectory(dir);
+            foreach (var f in files) File.WriteAllText(Path.Combine(dir, f.Name), f.Content);
+
+            foreach (var unit in files.Where(f => f.Name.EndsWith(".c", StringComparison.Ordinal)))
+            {
+                // A real compile, not -fsyntax-only: -Wreturn-type needs the control-flow graph
+                // gcc only builds while generating code, so a syntax-only run never reports a
+                // function that can fall off its end - which is how one shipped.
+                string devNull = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
+                var psi = new ProcessStartInfo(cc,
+                    $"-c -std=c11 -Werror=return-type -I. -o {devNull} {unit.Name}")
+                { WorkingDirectory = dir, RedirectStandardError = true, UseShellExecute = false };
+                using var p = Process.Start(psi)!;
+                var err = p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                if (p.ExitCode == 0) continue;
+
+                var first = err.Split('\n').FirstOrDefault(l => l.Contains(": error:", StringComparison.Ordinal)) ?? err;
+                failures.Add($"[seed {seed}] emitted invalid C: {first.Trim()}\n{src}");
+            }
         }
 
         if (failures.Count > 0)
         {
-            var shown = string.Join("\n\n", failures.Take(3));
-            var more = failures.Count > 5 ? $"\n\n... and {failures.Count - 5} more" : "";
+            const int shownCount = 3;
+            var shown = string.Join("\n\n", failures.Take(shownCount));
+            var more = failures.Count > shownCount ? $"\n\n... and {failures.Count - shownCount} more" : "";
             Assert.Fail($"{failures.Count} of {Seeds} generated programs failed:\n\n{shown}{more}");
         }
 

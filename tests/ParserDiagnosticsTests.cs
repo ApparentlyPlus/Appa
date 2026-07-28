@@ -3,8 +3,8 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Parse-time error coverage: targeted messages and dedicated codes for the
-/// mistakes users actually make, instead of a generic "expected X, found Y".
+/// Parse-time error coverage: targeted messages and dedicated codes for the mistakes users actually
+/// make, instead of a generic "expected X, found Y".
 /// </summary>
 public class ParserDiagnosticsTests
 {
@@ -38,7 +38,7 @@ public class ParserDiagnosticsTests
     [InlineData("func F() { let int x = 1; if (x = 3) { } }")]
     [InlineData("func F() { let int x = 1; while (x = 3) { } }")]
     [InlineData("func F() { for (let int i = 0; i = 5; i++) { } }")]
-    public void AssignmentInConditionSuggestsEquality(string src)
+    public void AssignInConditionHints(string src)
     {
         var ex = Parse(src);
         Assert.Equal(Codes.AssignInExpr, ex.Code);
@@ -51,7 +51,7 @@ public class ParserDiagnosticsTests
     [InlineData("func F() { G(1, 2; }", "expected ')'")]
     [InlineData("func F(int x", "expected ')'")]
     [InlineData("class C int x; }", "expected '{'")]
-    public void ExpectedTokenMessagesAreHumanReadable(string src, string expected)
+    public void ExpectedTokenReadable(string src, string expected)
     {
         Assert.Contains(expected, Parse(src).Message);
     }
@@ -71,7 +71,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void ProcessModeSpecifiedTwiceIsRejected()
+    public void DuplicateProcessModeRejected()
     {
         var ex = Parse("user { foreground process App : background { } }");
         Assert.Equal(Codes.BadDeclHeader, ex.Code);
@@ -93,7 +93,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void MissingProcessKeywordHintsAtFreeFuncError()
+    public void MissingProcessKeywordHints()
     {
         var ex = Parse("user { TicTacToe { thread T { entry func Run() { } } } }");
         Assert.Equal(Codes.BadDeclHeader, ex.Code);
@@ -134,7 +134,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void RejectedAnnotationPointsAtTheAnnotation()
+    public void PointsAtAnnotation()
     {
         var ex = Parse("@keep\nenum Color { Red }");
         Assert.Equal(Codes.BadAnnotation, ex.Code);
@@ -142,7 +142,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void TrailingReturnTypeNamesTheFunction()
+    public void TrailingReturnNamesFunc()
     {
         var ex = Parse("func Foo() -> int { return 1; }");
         Assert.Equal(Codes.BadDeclHeader, ex.Code);
@@ -151,7 +151,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void TrailingReturnTypeOnMethodNamesTheMethod()
+    public void TrailingReturnOnMethod()
     {
         var ex = Parse("class C { func Foo() -> int { return 1; } }");
         Assert.Equal(Codes.BadDeclHeader, ex.Code);
@@ -160,7 +160,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void TrailingReturnTypeOnOperatorNamesTheOperator()
+    public void TrailingReturnOnOperator()
     {
         var ex = Parse("class C { operator func +(C other) -> C { return self; } }");
         Assert.Equal(Codes.BadDeclHeader, ex.Code);
@@ -179,7 +179,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void TrailingReturnTypeOnExternNamesTheFunction()
+    public void TrailingReturnOnExtern()
     {
         var ex = Parse("@extern func F() -> int;");
         Assert.Equal(Codes.BadDeclHeader, ex.Code);
@@ -196,7 +196,7 @@ public class ParserDiagnosticsTests
     }
 
     [Fact]
-    public void FunctionPointerReturnTypeOnOperatorParses()
+    public void FuncPtrOperatorReturn()
     {
         var prog = SingleFileCompile.Parse("class C { operator func(int) -> int func +(C other) { return null; } }");
         var cls = Assert.IsType<ClassDecl>(prog.Items[0]);

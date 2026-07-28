@@ -3,16 +3,26 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// The guards on the four hand-written node dispatchers. These exist because a missing case
-/// in Monomorphizer's AST substituter or in IrRewriter/IrWalker is silent: the node is returned
-/// untouched and a whole subtree is quietly never visited. Two real bugs in this compiler had
-/// exactly that shape, so the inert set is asserted instead of assumed.
+/// The guards on the four hand-written node dispatchers, where a missing case is silent and two
+/// real bugs had that shape. They are [Conditional("DEBUG")] on purpose, so the calls vanish in
+/// Release and our negative tests skip there cleanly instead of failing.
 /// </summary>
 public class NodeCoverageTests
 {
+    private const bool GuardsActive =
+#if DEBUG
+        true;
+#else
+        false;
+#endif
+
+    private const string NotInRelease = "NodeCoverage's guards are [Conditional(\"DEBUG\")] and compile out of a Release build";
+
     [Fact]
     public void InertNodesOk()
     {
+        if (!GuardsActive) { Assert.Skip(NotInRelease); return; }
+
         NodeCoverage.AssertInertIrExpr(new IrLitInt(1), "test");
         NodeCoverage.AssertInertIrExpr(new IrVar("x", IrType.Int), "test");
         NodeCoverage.AssertInertIrStmt(new IrBreak(), "test");
@@ -24,11 +34,12 @@ public class NodeCoverageTests
     [Fact]
     public void ChildNodesRejected()
     {
+        if (!GuardsActive) { Assert.Skip(NotInRelease); return; }
+
         var lit = new IrLitInt(1);
         Assert.Throws<System.Diagnostics.UnreachableException>(() =>
             NodeCoverage.AssertInertIrExpr(new IrBinOp(BinOp.Add, lit, lit, IrType.Int), "test"));
-        Assert.Throws<System.Diagnostics.UnreachableException>(() =>
-            NodeCoverage.AssertInertIrStmt(new IrExprStmt(lit), "test"));
+        Assert.Throws<System.Diagnostics.UnreachableException>(() => NodeCoverage.AssertInertIrStmt(new IrExprStmt(lit), "test"));
         Assert.Throws<System.Diagnostics.UnreachableException>(() =>
             NodeCoverage.AssertInertAstStmt(new ReturnStmt(null, TextSpan.None)));
     }
@@ -36,6 +47,8 @@ public class NodeCoverageTests
     [Fact]
     public void RejectionExplains()
     {
+        if (!GuardsActive) { Assert.Skip(NotInRelease); return; }
+
         var ex = Assert.Throws<System.Diagnostics.UnreachableException>(() =>
             NodeCoverage.AssertInertIrExpr(new IrInterp([]), "IrWalker.WalkExpr"));
         Assert.Contains("IrWalker.WalkExpr", ex.Message);

@@ -3,20 +3,16 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Coverage for Pipeline.ValidateIntrinsics - the ARC runtime contract check.
-///
-/// This validation deliberately lives at the CLI front-end layer instead of inside
-/// BuildModule, because BuildModule legitimately runs over stdlib-free input (every other
-/// test file in this project does exactly that through SingleFileCompile). These tests
-/// therefore drive it the same way RunBuild/RunCheck do: check a source, then run the
-/// validator over the resulting module explicitly.
+/// Coverage for Pipeline.ValidateIntrinsics - the ARC runtime contract check. It lives at the CLI
+/// layer, not BuildModule (which has to work without stdlib), so these drive
+/// it the way RunBuild does: check a source, then run the validator over the module.
 /// </summary>
 public class IntrinsicValidationTests
 {
     /// <summary>
-    /// Checks a source with no libgata, then runs the intrinsic validator over the result.
-    /// Asserts the source itself was otherwise clean so a typo in a fixture can't masquerade
-    /// as the diagnostic under test.
+    /// Checks a source with no libgata, then runs the intrinsic validator over the result. Asserts
+    /// the source itself was otherwise clean so a typo in a fixture can't masquerade as the
+    /// diagnostic under test.
     /// </summary>
     private static List<Diagnostic> ValidateOf(string src)
     {
@@ -32,7 +28,7 @@ public class IntrinsicValidationTests
     }
 
     [Fact]
-    public void ManagedClassWithoutArcBindingsIsRejected()
+    public void ManagedClassNeedsArcBindings()
     {
         var found = ValidateOf("""
             class Box {
@@ -92,7 +88,7 @@ public class IntrinsicValidationTests
     }
 
     [Fact]
-    public void PartialArcBindingNamesOnlyTheMissingRoles()
+    public void PartialArcNamesMissingRoles()
     {
         var d = Assert.Single(ValidateOf("""
             @intrinsic(obj_header)

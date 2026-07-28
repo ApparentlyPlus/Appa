@@ -3,27 +3,16 @@ namespace Appa.Tests;
 using System.Diagnostics;
 
 /// <summary>
-/// Compiles the emitted C for every torture-corpus program that checks clean, and asserts
-/// the host C compiler accepts it.
-///
-/// This is the strongest robustness check in the suite and the one that finds what nobody
-/// thought to look for. The hand-written assertions in TortureTests can only catch invalid
-/// output someone predicted -- an empty enum body, an unbalanced brace. gcc catches the rest
-/// by construction: a struct that contains itself, a typedef used before it is defined, a
-/// subscript that isn't an integer, a member load through a non-pointer, a function emitted
-/// twice under one name. Every one of those was a real defect found here instead of reasoned
-/// about, and each is now rejected in Gata's own terms before emission.
-///
-/// Skips when no C compiler is installed, so the suite still runs on a bare machine.
+/// Compiles the emitted C for every corpus program that checks clean. The strongest check here:
+/// hand-written assertions only catch output someone predicted, while gcc catches a self-containing
+/// struct or a non-integer subscript.
 /// </summary>
 public class EmittedCCompilesTests
 {
     /// <summary>
-    /// A stand-in environment. Corpus cases are single files that import no libgata, so they
-    /// declare no realm and no floor: without this Layout.Compose emits only shared.h and
-    /// there is nothing to compile. The preamble supplies what a real environment would --
-    /// the libc headers, the include of shared.h, and definitions for the two ARC roles
-    /// Ownership resolves silently when libgata is absent.
+    /// A stand-in environment. Corpus cases import no libgata and so declare no realm, leaving
+    /// Layout.Compose nothing but shared.h to emit. This supplies the libc headers, the shared.h
+    /// include, and the two ARC roles Ownership resolves silently.
     /// </summary>
     private const string StubEnvironment = """
         @preamble(kernel) native {
@@ -39,19 +28,16 @@ public class EmittedCCompilesTests
         """;
 
     /// <summary>
-    /// True if a C diagnostic is an artifact of the stub environment instead of a compiler
-    /// defect.
-    ///
-    /// The only such artifact is libgata's String. A single-file corpus case imports no
-    /// stdlib, so String has no definition to emit, and anything that touches a string
-    /// literal or the String type produces C that names an incomplete type. Matching on the
-    /// diagnostic text instead of on case names keeps every other case in scope, including
-    /// the ones in those same families that have nothing to do with strings.
+    /// True if a C diagnostic is an artifact of the stub environment instead of a defect - only
+    /// libgata's String, since a corpus case imports no stdlib. Matching on the diagnostic text
+    /// over case names keeps sibling test families in scope.
     /// </summary>
     private static bool IsStubArtifact(string diagnostic) =>
         diagnostic.Contains("gata_String", StringComparison.Ordinal);
 
-    /// <summary>Locates a usable host C compiler, or null.</summary>
+    /// <summary>
+    /// Locates a usable host C compiler, or null.
+    /// </summary>
     private static string? FindCompiler()
     {
         foreach (var exe in (string[])["cc", "gcc", "clang"])
@@ -71,7 +57,7 @@ public class EmittedCCompilesTests
     }
 
     [Fact]
-    public void EveryCleanCorpusProgramEmitsCompilableC()
+    public void CorpusCompiles()
     {
         var cc = FindCompiler();
         if (cc == null)
@@ -80,42 +66,38 @@ public class EmittedCCompilesTests
             return;
         }
 
-        var work = Directory.CreateTempSubdirectory("appa-torture-c-").FullName;
+        using var work = TempDir.Create("appa-torture-c-");
         var failures = new List<string>();
         int compiled = 0;
 
-        try
+        foreach (var c in TortureCorpus.All)
         {
-            foreach (var c in TortureCorpus.All)
+            var src = StubEnvironment + c.Source;
+            var files = FrontEnd(src);
+            if (files == null) continue;
+
+            var dir = work.Combine("u" + compiled);
+            Directory.CreateDirectory(dir);
+            foreach (var f in files) File.WriteAllText(Path.Combine(dir, f.Name), f.Content);
+
+            foreach (var unit in files.Where(f => f.Name.EndsWith(".c", StringComparison.Ordinal)))
             {
-                var src = StubEnvironment + c.Source;
-                var files = FrontEnd(src);
-                if (files == null) continue;
+                compiled++;
+                // A real compile: -Wreturn-type needs the CFG gcc builds only while generating
+                // code, so -fsyntax-only never sees a function falling off its end. Just that one
+                // warning is promoted, keeping this pinned to "broken", not C style.
+                var psi = new ProcessStartInfo(cc,
+                    $"-c -std=c11 -Werror=return-type -I. -o {(OperatingSystem.IsWindows() ? "NUL" : "/dev/null")} {unit.Name}")
+                { WorkingDirectory = dir, RedirectStandardError = true, UseShellExecute = false };
+                using var p = Process.Start(psi)!;
+                var err = p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                if (p.ExitCode == 0 || IsStubArtifact(err)) continue;
 
-                var dir = Path.Combine(work, "u" + compiled);
-                Directory.CreateDirectory(dir);
-                foreach (var f in files) File.WriteAllText(Path.Combine(dir, f.Name), f.Content);
-
-                foreach (var unit in files.Where(f => f.Name.EndsWith(".c", StringComparison.Ordinal)))
-                {
-                    compiled++;
-                    var psi = new ProcessStartInfo(cc, $"-fsyntax-only -std=c11 -I. {unit.Name}")
-                    { WorkingDirectory = dir, RedirectStandardError = true, UseShellExecute = false };
-                    using var p = Process.Start(psi)!;
-                    var err = p.StandardError.ReadToEnd();
-                    p.WaitForExit();
-                    if (p.ExitCode == 0) continue;
-
-                    var first = err.Split('\n').FirstOrDefault(l => l.Contains(": error:", StringComparison.Ordinal))
-                                ?? err.Split('\n').FirstOrDefault() ?? "<no diagnostic>";
-                    if (IsStubArtifact(err)) continue;
-                    failures.Add($"[{c.Name}] {unit.Name}: {first.Trim()}\n{c.Source}");
-                }
+                var first = err.Split('\n').FirstOrDefault(l => l.Contains(": error:", StringComparison.Ordinal))
+                            ?? err.Split('\n').FirstOrDefault() ?? "<no diagnostic>";
+                failures.Add($"[{c.Name}] {unit.Name}: {first.Trim()}\n{c.Source}");
             }
-        }
-        finally
-        {
-            try { Directory.Delete(work, recursive: true); } catch { /* best effort */ }
         }
 
         Assert.True(compiled > 0, "no translation units were produced; the stub environment stopped working");
@@ -127,9 +109,9 @@ public class EmittedCCompilesTests
     }
 
     /// <summary>
-    /// Runs the front end over a source and returns the emitted files, or null if the program
-    /// was rejected, crashed, or produced nothing. Only programs the compiler accepts are
-    /// interesting here: a rejected one was never going to be emitted.
+    /// Runs the front end over a source and returns the emitted files, or null if the program was
+    /// rejected, crashed, or produced nothing. Only programs the compiler accepts are interesting
+    /// here: a rejected one was never going to be emitted.
     /// </summary>
     private static IReadOnlyList<OutputFile>? FrontEnd(string src)
     {

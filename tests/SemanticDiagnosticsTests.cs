@@ -3,9 +3,9 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Semantic enforcement coverage for the rules that previously fell through
-/// unchecked: postfix operand validation, let-type inference limits, duplicate
-/// switch labels, enum/union member hygiene, and control-flow divergence.
+/// Semantic enforcement coverage for the rules that previously fell through unchecked: postfix
+/// operand validation, let-type inference limits, duplicate switch labels, enum/union member
+/// hygiene, and control-flow divergence.
 /// </summary>
 public class SemanticDiagnosticsTests
 {
@@ -115,7 +115,7 @@ public class SemanticDiagnosticsTests
     [InlineData("v = 1.5;", "let double x = c.v;")]
     [InlineData("v = true;", "let bool x = c.v;")]
     [InlineData("v = 'x';", "let char x = c.v;")]
-    public void FieldTypeInfersFromLiteralInitializer(string field, string use)
+    public void FieldInfersFromLiteral(string field, string use)
     {
         AssertClean($$"""
             class C { public {{field}} }
@@ -127,13 +127,13 @@ public class SemanticDiagnosticsTests
     }
 
     [Fact]
-    public void FieldWithNonLiteralInitializerCannotInfer()
+    public void NonLiteralFieldCannotInfer()
     {
         AssertError(Codes.CannotInfer, "class C { v = 1 + 2; }");
     }
 
     [Fact]
-    public void InferredFieldIsUsableInsideItsClass()
+    public void InferredFieldInClass()
     {
         AssertClean("""
             class Counter {
@@ -203,6 +203,47 @@ public class SemanticDiagnosticsTests
             "union U { A(int x), B, A } kernel { entry func Main() { } }");
     }
 
+    [Fact]
+    public void VariantWithoutCallOnce()
+    {
+        var (diag, _) = SingleFileCompile.Check(
+            "union U { A(int x), Nil } kernel { entry func Main() { let U q = U.Nil; } }");
+
+        var errors = diag.All.Where(d => d.Severity == Severity.Error).ToList();
+        Assert.Single(errors);
+        Assert.Equal(Codes.UndefinedVariable, errors[0].Code);
+        Assert.Contains("union variant", errors[0].Message);
+        Assert.Contains(errors[0].Hints, h => h.Contains("U.Nil()"));
+    }
+
+    [Fact]
+    public void BadTypeArgReportedOnce()
+    {
+        var (diag, _) = SingleFileCompile.Check(
+            "class C { public int n; } " +
+            "class G[T] { " +
+            "  public usize func A(T x) { unsafe { return x as usize; } } " +
+            "  public usize func B(T x) { unsafe { return x as usize; } } " +
+            "  public usize func C2(T x) { unsafe { return x as usize; } } } " +
+            "kernel { entry func Main() { let G[C] g = new G[C](); } }");
+
+        var errors = diag.All.Where(d => d.Severity == Severity.Error).ToList();
+        Assert.Single(errors);
+        Assert.Equal(Codes.InvalidCast, errors[0].Code);
+        Assert.Contains(errors[0].Hints, h => h.Contains("G[C]"));
+    }
+
+    [Fact]
+    public void UnknownVariantNamesUnion()
+    {
+        var (diag, _) = SingleFileCompile.Check(
+            "union U { A(int x), Nil } kernel { entry func Main() { let U q = U.Zzz; } }");
+
+        var errors = diag.All.Where(d => d.Severity == Severity.Error).ToList();
+        Assert.Single(errors);
+        Assert.Contains("has no variant 'Zzz'", errors[0].Message);
+    }
+
     #endregion
 
     #region Control-flow divergence
@@ -210,20 +251,20 @@ public class SemanticDiagnosticsTests
     [Theory]
     [InlineData("int func F() { for (;;) { } } kernel { entry func Main() { let int x = F(); } }")]
     [InlineData("int func F() { while (true) { } } kernel { entry func Main() { let int x = F(); } }")]
-    public void InfiniteLoopSatisfiesMissingReturn(string src)
+    public void InfiniteLoopSatisfiesReturn(string src)
     {
         AssertClean(src);
     }
 
     [Fact]
-    public void BreakableInfiniteLoopStillNeedsReturn()
+    public void BreakableLoopNeedsReturn()
     {
         AssertError(Codes.MissingReturn,
             "int func F() { while (true) { break; } } kernel { entry func Main() { let int x = F(); } }");
     }
 
     [Fact]
-    public void BreakInNestedLoopDoesNotEscapeOuter()
+    public void BreakStaysInLoop()
     {
         AssertClean("""
         int func F() { while (true) { while (true) { break; } } }
@@ -236,7 +277,7 @@ public class SemanticDiagnosticsTests
     #region Match diagnostics
 
     [Fact]
-    public void UnknownVariantErrorPointsAtTheCase()
+    public void UnknownVariantPointsAtCase()
     {
         var src = """
         union U { A, B }
@@ -301,7 +342,7 @@ public class SemanticDiagnosticsTests
         """);
         Assert.False(diag.HasErrors, string.Join("; ", diag.All.Select(d => d.Message)));
         var e = module!.Enums.Single();
-        string? ValueOf(string name) => e.Members.Single(m => m.Item1 == name).Item2;
+        string? ValueOf(string name) => e.Members.Single(m => m.Name == name).CValue;
         Assert.Equal("7", ValueOf("All"));
         Assert.Equal("7", ValueOf("Also"));
         Assert.Equal("-6", ValueOf("Neg"));
@@ -310,14 +351,14 @@ public class SemanticDiagnosticsTests
     }
 
     [Fact]
-    public void ImplicitEnumMembersFoldFromPreviousValue()
+    public void ImplicitEnumMembersFold()
     {
         var (diag, module) = SingleFileCompile.Check("""
         enum E { A = 10, B, C = B + 5 }
         kernel { entry func Main() { let E e = E.C; if (e == E.C) { } } }
         """);
         Assert.False(diag.HasErrors);
-        Assert.Equal("16", module!.Enums.Single().Members.Single(m => m.Item1 == "C").Item2);
+        Assert.Equal("16", module!.Enums.Single().Members.Single(m => m.Name == "C").CValue);
     }
 
     [Theory]
@@ -355,7 +396,7 @@ public class SemanticDiagnosticsTests
     }
 
     [Fact]
-    public void CompoundOperatorOperandTypeIsChecked()
+    public void CompoundOperandChecked()
     {
         AssertError(Codes.ArgTypeMismatch, VecDecl + """
         kernel { entry func Main() {
@@ -366,7 +407,7 @@ public class SemanticDiagnosticsTests
     }
 
     [Fact]
-    public void MatchingOperatorOperandStillChecks()
+    public void MatchingOperandChecks()
     {
         AssertClean(VecDecl + """
         kernel { entry func Main() {
@@ -393,7 +434,7 @@ public class SemanticDiagnosticsTests
     #region Diagnostic hint placement
 
     [Fact]
-    public void UndefinedMethodSuggestionIsAHintNotInlineText()
+    public void MethodSuggestionHint()
     {
         var (diag, _) = SingleFileCompile.Check("""
             class Console { public static void func Home() { } }
@@ -405,7 +446,7 @@ public class SemanticDiagnosticsTests
     }
 
     [Fact]
-    public void UndefinedMethodWithNoCloseCandidateHasNoHint()
+    public void NoCandidateNoHint()
     {
         var (diag, _) = SingleFileCompile.Check("""
             class Console { public static void func Home() { } }
@@ -413,6 +454,117 @@ public class SemanticDiagnosticsTests
             """);
         var d = Assert.Single(diag.All, x => x.Code == Codes.UndefinedMethod);
         Assert.Empty(d.Hints);
+    }
+
+    #endregion
+
+    #region 'Name[x]' parsed as indexing instead of a type arg
+
+    // 'Maybe[int].Found(7)' and 'arr[i].field' are the same tokens, so the parser keeps both
+    // readings and the resolver picks one. These pin the choice, because getting it wrong is
+    // invisible on working code and only shows up on the diagnostics for broken code.
+
+    [Fact]
+    public void IndexedFieldNamesTheFix()
+    {
+        // The trailing '.x' is what makes this ambiguous: without it the brackets can only be an
+        // index, and the type reading is never attempted.
+        var (diag, _) = SingleFileCompile.Check("""
+            class Pt { public int x; func _init() { } }
+            class Holder {
+                [2]Pt items;
+                func _init() { }
+                public int func Bad() { let int i = 0; return items[i].x; }
+            }
+            kernel { entry func Main() { } }
+            """);
+        Assert.Contains(diag.All, d => d.Code == Codes.UndefinedVariable && d.Message.Contains("self.items"));
+        Assert.DoesNotContain(diag.All, d => d.Message.Contains("items_i") || d.Message.Contains("is a type"));
+    }
+
+    [Fact]
+    public void IndexedUnknownUndefined()
+    {
+        var (diag, _) = SingleFileCompile.Check("""
+            class Pt { public int x; func _init() { } }
+            kernel { entry func Main() {
+                let [2]Pt items = default([2]Pt);
+                let int i = 0;
+                let int n = itemz[i].x;
+            } }
+            """);
+        Assert.Contains(diag.All, d => d.Code == Codes.UndefinedVariable && d.Message.Contains("'itemz'"));
+        Assert.DoesNotContain(diag.All, d => d.Message.Contains("itemz_i") || d.Message.Contains("is a type"));
+    }
+
+    [Fact]
+    public void ShadowingLocalNeedsIndex()
+    {
+        AssertClean("""
+            union Opt[V] { Some(V v), None }
+            kernel { entry func Main() {
+                let [2]int Opt = default([2]int);
+                let int i = 0;
+                let int shadowed = Opt[i];
+                let Opt[bool] o = Opt[bool].Some(true);
+            } }
+            """);
+    }
+
+    [Theory]
+    [InlineData("kernel { entry func Main() { let int n = Nope[int].A(); } }",
+                "unknown generic type 'Nope'")]
+    [InlineData("union U { A(int v), B } kernel { entry func Main() { let U x = U[int].A(1); } }",
+                "'U' is not generic")]
+    [InlineData("class Box[T] { public T v; func _init() { } } " +
+                "kernel { entry func Main() { let Box[int] b = new Box[int](); let int n = Box[int].Nope(); } }",
+                "'Box[int]' is not a union")]
+    public void TypeRefNamesWhatWasWritten(string src, string expected)
+    {
+        var (diag, _) = SingleFileCompile.Check(src);
+        Assert.Contains(diag.All, d => d.Message.Contains(expected));
+        Assert.DoesNotContain(diag.All, d => d.Message.Contains("Nope_int") || d.Message.Contains("U_int")
+                                             || d.Message.Contains("Box_int"));
+    }
+
+    #endregion
+
+    #region Expected-type inference for generic union variants
+
+    // A payload-free variant says nothing about the type argument, so the instantiation comes
+    // from the enclosing binding. That expectation must not outlive the position it came from.
+
+    private const string OptDecl = """
+        union Opt[V] { Some(V v), None }
+        int func Take(Opt[int] o) { return 1; }
+        Opt[bool] func Wrap(int n) { return Opt.None(); }
+        """;
+
+    [Fact]
+    public void ExpectationDoesNotDecideArg()
+    {
+        var (diag, _) = SingleFileCompile.Check(OptDecl + """
+            kernel { entry func Main() { let Opt[bool] s = Wrap(Take(Opt.None())); } }
+            """);
+        var first = diag.All.First(d => d.Severity == Severity.Error);
+        Assert.Equal(Codes.CannotInfer, first.Code);
+        Assert.Contains(first.Hints, h => h.Contains("explicit type"));
+    }
+
+    [Fact]
+    public void ExplicitInstantiationSettlesArg()
+    {
+        AssertClean(OptDecl + """
+            kernel { entry func Main() { let Opt[bool] s = Wrap(Take(Opt[int].None())); } }
+            """);
+    }
+
+    [Fact]
+    public void ExpectationDecidesOwnPosition()
+    {
+        AssertClean(OptDecl + """
+            kernel { entry func Main() { let Opt[int] a = Opt.None(); let int n = Take(a); } }
+            """);
     }
 
     #endregion
