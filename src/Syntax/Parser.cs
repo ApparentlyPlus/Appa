@@ -86,6 +86,18 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         return Cur.Kind == k;
     }
 
+    private bool AtValue(string word)
+    {
+        return Cur.Kind == TK.Ident && Cur.Value == word;
+    }
+
+    private bool AtProcessStart()
+    {
+        if (At(TK.Foreground) || At(TK.Background)) return true;
+        return AtValue("process") && Peek().Kind == TK.Ident
+            && (Peek(2).Kind == TK.LBrace || Peek(2).Kind == TK.Colon);
+    }
+
     private bool Try(TK k) { if (At(k)) { Advance(); return true; } return false; }
 
     private bool AtP(string v)
@@ -237,9 +249,9 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         if (At(TK.Union)) { RejectAnns(anns, "a union"); return ParseUnionDecl(anns, s); }
         if (At(TK.Class)) { RejectAnns(anns, "a class", allowKeep: true, allowBuiltin: true); return ParseClassDecl(anns, s); }
         if (At(TK.Module)) { RejectAnns(anns, "a module", allowKeep: true); return ParseModuleDecl(anns, s); }
-        if (At(TK.Kernel)) { RejectAnns(anns, "kernel"); return ParseContextDecl("kernel"); }
-        if (At(TK.User)) { RejectAnns(anns, "user"); return ParseContextDecl("user"); }
-        if (At(TK.Process) || At(TK.Foreground) || At(TK.Background))
+        if (At(TK.Realm)) { RejectAnns(anns, "a realm"); return ParseRealmDecl(); }
+        if (At(TK.Kernel)) RequireRealmKeyword();
+        if (AtProcessStart())
             { RejectAnns(anns, "a process"); return ParseProcessDeclTop(); }
         if (At(TK.AtExtern)) return ParseExternDecl(anns, s);
         return ParseFreeFuncDecl(anns, s);
@@ -284,9 +296,22 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         return new ExternFuncDecl(ret, name, parms, To(s), anns);
     }
 
-    private ContextDecl ParseContextDecl(string kind)
+    /// <summary>
+    /// Parses a 'realm kernel { … }' or 'realm userspace { … }' block. There are exactly two realms;
+    /// 'kernel' is a keyword, 'userspace' is matched by value since nothing else may follow 'realm'.
+    /// </summary>
+    private ContextDecl ParseRealmDecl()
     {
-        int s = Cur.Span.Start; Advance(); Expect(TK.LBrace);
+        int s = Cur.Span.Start;
+        Advance(); // 'realm'
+        Realm kind = Realm.None;
+        if (At(TK.Kernel)) { kind = Realm.Kernel; Advance(); }
+        else if (AtValue("userspace")) { kind = Realm.User; Advance(); }
+        else
+            Fail($"unknown realm {Found()}; the only realms are 'kernel' and 'userspace'",
+                 Codes.UnknownRealm,
+                 Cur.Kind == TK.Ident ? Suggest.Hints(Cur.Value, ["kernel", "userspace"]) : []);
+        Expect(TK.LBrace);
         List<TopLevel> items = [];
         while (!At(TK.RBrace) && !At(TK.EOF)) items.Add(ParseContextItem());
         Expect(TK.RBrace);
@@ -294,12 +319,23 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     }
 
     /// <summary>
-    /// Dispatches to the correct parser for a single item inside a kernel or user block. Context
-    /// blocks can't be nested, so kernel and user keywords are hard errors here.
+    /// Reports a bare 'kernel' that is missing its 'realm' prefix. Kept as a dedicated diagnostic so
+    /// the pre-'realm' spelling gives useful advice, not a generic syntax error.
+    /// </summary>
+    private void RequireRealmKeyword()
+    {
+        Fail("expected 'realm' before 'kernel'", Codes.MissingRealmKeyword,
+             ["write 'realm kernel { ... }'"]);
+    }
+
+    /// <summary>
+    /// Dispatches to the correct parser for a single item inside a realm block. Realm blocks can't be
+    /// nested, so a nested 'realm' is a hard error here.
     /// </summary>
     private TopLevel ParseContextItem()
     {
-        if (At(TK.Kernel) || At(TK.User)) Fail("contexts cannot be nested", Codes.InvalidNesting);
+        if (At(TK.Realm)) Fail("a 'realm' block cannot be nested inside another", Codes.InvalidNesting);
+        if (At(TK.Kernel)) RequireRealmKeyword();
         int s = Cur.Span.Start;
         var anns = ParseAnnotations();
         if (At(TK.NativeContent)) return new NativeBlock(ParseNativeBody(Advance()), To(s), anns);
@@ -309,7 +345,7 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         if (At(TK.Union)) { RejectAnns(anns, "a union"); return ParseUnionDecl(anns, s); }
         if (At(TK.Class)) { RejectAnns(anns, "a class", allowKeep: true, allowBuiltin: true); return ParseClassDecl(anns, s); }
         if (At(TK.Module)) { RejectAnns(anns, "a module", allowKeep: true); return ParseModuleDecl(anns, s); }
-        if (At(TK.Process) || At(TK.Foreground) || At(TK.Background))
+        if (AtProcessStart())
             { RejectAnns(anns, "a process"); return ParseProcessDeclTop(); }
         return ParseFreeFuncDecl(anns, s);
     }
@@ -589,7 +625,7 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     {
         int s = Cur.Span.Start;
         if (At(TK.Class) || At(TK.Module)) Fail("classes and modules cannot be nested", Codes.InvalidNesting);
-        if (At(TK.Kernel) || At(TK.User)) Fail("context blocks cannot appear inside a class", Codes.InvalidNesting);
+        if (At(TK.Realm)) Fail("a 'realm' block cannot appear inside a class", Codes.InvalidNesting);
 
         // fields { } block is a raw C struct fields injected verbatim into the emitted typedef.
         if (At(TK.Fields)) return new FieldsBlock(ParseNativeBody(Advance()), To(s));
@@ -740,7 +776,8 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         bool modeExplicit = false;
         if (At(TK.Foreground)) { mode = "foreground"; modeExplicit = true; Advance(); }
         else if (At(TK.Background)) { mode = "background"; modeExplicit = true; Advance(); }
-        Expect(TK.Process);
+        if (!AtValue("process")) Fail($"expected 'process', found {Found()}", Codes.BadDeclHeader);
+        Advance();
         var name = Expect(TK.Ident).Value;
         if (Try(TK.Colon))
         {
@@ -771,7 +808,7 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
         string? mode = null;
         if (At(TK.Foreground)) { mode = "foreground"; Advance(); }
         else if (At(TK.Background)) { mode = "background"; Advance(); }
-        if (!At(TK.Thread)) Fail("a process body may only contain 'thread' declarations", Codes.BadDeclHeader);
+        if (!AtValue("thread")) Fail("a process body may only contain 'thread' declarations", Codes.BadDeclHeader);
         Advance();
         var name = Expect(TK.Ident).Value;
         Expect(TK.LBrace);
@@ -789,7 +826,10 @@ internal sealed class Parser(IReadOnlyList<Token> tokens)
     private EntryFuncDecl ParseThreadEntry()
     {
         int s = Cur.Span.Start;
-        if (At(TK.Thread)) Fail("threads cannot be nested", Codes.InvalidNesting);
+        // 'thread' is contextual, so this must test the spelling. Without it a nested thread falls
+        // through to the entry-func parse and reports "expected 'entry'", which is strictly worse
+        // advice for a construct people do try to write.
+        if (AtValue("thread")) Fail("threads cannot be nested", Codes.InvalidNesting);
         var mods = ParseMods();
         if (!Try(TK.Entry)) Fail("a thread body must contain a single 'entry func'", Codes.BadDeclHeader);
         TypeSpec? ret = At(TK.Func) && Peek().Kind == TK.Ident ? null : ParseTypeSpec();
