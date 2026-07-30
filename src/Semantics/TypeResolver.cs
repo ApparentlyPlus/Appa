@@ -1878,7 +1878,7 @@ internal sealed class TypeResolver(
             return new IrStaticCall(fallback, IrType.Void, args);
         }
 
-        string mangled = fd.Name + "_" + string.Join("_", fd.GenericParams.Select(p => Monomorphizer.SanitizeTypeName(binds[p].ToSpecString())));
+        string mangled = Mangler.GenericInstance(fd.Name, fd.GenericParams.Select(p => Monomorphizer.SanitizeTypeName(binds[p].ToSpecString())));
         _usedFn.Add((t.File, fd.Name));
         if (_genSeen.Add(mangled))
             _genQ.Enqueue((fd, t.File, t.Realm, binds, mangled));
@@ -1934,7 +1934,7 @@ internal sealed class TypeResolver(
             return FallbackCall();
         }
 
-        string mangled = md.Name + "_" + string.Join("_", md.GenericParams.Select(p => Monomorphizer.SanitizeTypeName(binds[p].ToSpecString())));
+        string mangled = Mangler.GenericInstance(md.Name, md.GenericParams.Select(p => Monomorphizer.SanitizeTypeName(binds[p].ToSpecString())));
         string seenKey = owner + "::" + mangled;
         _usedMth.Add(new MemberKey(owner, md.Name));
         if (_genSeen.Add(seenKey))
@@ -3501,7 +3501,7 @@ internal sealed class TypeResolver(
             return new IrInstanceCall(recv, Mangler.FreeFunc(ma.Member, [], false, false, false), IrType.Void, args);
         }
 
-        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: name(args)
+        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: name(args)
         if (ce.Callee is IdentExpr id)
         {
             // local variable holding a function pointer shadows any free function of the same name
