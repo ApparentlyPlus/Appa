@@ -143,8 +143,10 @@ public class ScopeTreeTests
     public void BinderInertWithoutScopes()
     {
         var r = Bind("class Global { int n; } realm kernel { entry func Main() { } }");
-        Assert.Equal("Main@kernel", r.Index.Resolve(r.Tree.Intern(ScopeId.Root, "kernel", Realm.Kernel), "Main"));
+        var kernel = r.Tree.Intern(ScopeId.Root, "kernel", Realm.Kernel);
+        Assert.Null(r.Index.Resolve(kernel, "Main"));
         Assert.Null(r.Index.Resolve(ScopeId.Root, "Global"));
+        Assert.False(r.Index.HasScopedDeclarations);
     }
 
     [Fact]
