@@ -38,7 +38,7 @@ public class ScopeTreeTests
     }
 
     [Fact]
-    public void SameProcessNameInDifferentRealmsDoesNotCollide()
+    public void SameProcessNameDistinct()
     {
         var t = new ScopeTree();
         var kp = t.Intern(t.Intern(ScopeId.Root, "kernel", Realm.Kernel), "P", Realm.None);
@@ -58,7 +58,7 @@ public class ScopeTreeTests
     }
 
     [Fact]
-    public void QualifiedNamesUseCharactersIdentifiersCannotContain()
+    public void QualifiedNamesNotIdents()
     {
         var t = new ScopeTree();
         var proc = t.Intern(t.Intern(ScopeId.Root, "userspace", Realm.User), "App", Realm.None);
@@ -113,8 +113,7 @@ public class ScopeTreeTests
         var sources = new SourceSet();
         sources.Add("<test>", src);
         var prog = SingleFileCompile.Parse(src);
-        return new ScopeBinder(new DiagnosticBag(sources))
-            .Bind([("<test>", prog)]);
+        return new ScopeBinder(new DiagnosticBag(sources)).Bind([("<test>", prog)]);
     }
 
     [Fact]
@@ -150,7 +149,7 @@ public class ScopeTreeTests
     }
 
     [Fact]
-    public void ScopeOfReportsWhereAQualifiedNameWasDeclared()
+    public void ScopeOfNamesDeclaring()
     {
         var t = new ScopeTree();
         var index = new ScopeIndex(t);

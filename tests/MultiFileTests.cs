@@ -315,4 +315,72 @@ public class MultiFileTests
 
         fails.Assert("random import graphs that did not build");
     }
+
+    [Theory]
+    [InlineData("imported-unmarked", true)]
+    [InlineData("imported-marked", false)]
+    [InlineData("own-file-unmarked", true)]
+    [InlineData("own-file-marked", false)]
+    [InlineData("not-imported-unmarked", false)]
+    [InlineData("not-imported-marked", true)]
+    public void CrossFileShadowingExplicit(string shape, bool rejected)
+    {
+        string mark = shape.EndsWith("-marked", StringComparison.Ordinal) ? "@shadows " : "";
+        string realm = $"realm userspace {{ {mark}class Widget {{ public int m; }} entry func Main() {{ }} }}";
+        const string widget = "class Widget { public int n; }";
+
+        var files = shape.Split('-')[0] switch
+        {
+            "imported" => (("src/lib.g", widget), ("src/main.g", $"import \"src/lib.g\";\n{realm}\n")),
+            "own" => (("src/lib.g", "public int func Unused() { return 1; }"),
+                      ("src/main.g", $"{widget}\n{realm}\n")),
+            _ => (("src/lib.g", widget), ("src/main.g", $"{realm}\n")),
+        };
+
+        var c = new MultiFileCase($"shadow/{shape}", [files.Item1, files.Item2], Expect.Any);
+        using var work = TempDir.Create("appa-multifile-");
+        var r = Build(c, work);
+
+        Assert.Null(r.Crash);
+        Assert.Equal(rejected, r.Diag!.All.Any(d => d.Code == Codes.UnmarkedShadow));
+    }
+
+    [Theory]
+    [InlineData("unmarked", true)]
+    [InlineData("marked", false)]
+    public void ShadowingSeesAllFiles(string shape, bool rejected)
+    {
+        string mark = shape == "marked" ? "@shadows " : "";
+        var c = new MultiFileCase($"shadow/masked-{shape}",
+        [
+            // Resolved first and file-local, so it must not answer for the name that lib.g exports.
+            ("src/aaa.g", "private int func Helper() { return 0; }"),
+            ("src/lib.g", "public int func Helper() { return 1; }"),
+            ("src/main.g", "import \"src/aaa.g\";\nimport \"src/lib.g\";\n" +
+                           $"realm userspace {{ {mark}int func Helper() {{ return 2; }} entry func Main() {{ }} }}\n"),
+        ], Expect.Any);
+
+        using var work = TempDir.Create("appa-multifile-");
+        var r = Build(c, work);
+
+        Assert.Null(r.Crash);
+        Assert.Equal(rejected, r.Diag!.All.Any(d => d.Code == Codes.UnmarkedShadow));
+    }
+
+    [Fact]
+    public void PrivateNotShadowed()
+    {
+        var c = new MultiFileCase("shadow/private-elsewhere",
+        [
+            ("src/lib.g", "private int func Solo() { return 0; }"),
+            ("src/main.g", "import \"src/lib.g\";\n" +
+                           "realm userspace { int func Solo() { return 2; } entry func Main() { } }\n"),
+        ], Expect.Any);
+
+        using var work = TempDir.Create("appa-multifile-");
+        var r = Build(c, work);
+
+        Assert.Null(r.Crash);
+        Assert.DoesNotContain(r.Diag!.All, d => d.Code == Codes.UnmarkedShadow);
+    }
 }
