@@ -367,9 +367,19 @@ internal sealed class SymbolTable
         return _methods.TryGetValue(new(cls, method), out var l) ? l[^1] : null;
     }
 
+    public IEnumerable<(string Name, string CName)> Externs()
+    {
+        foreach (var (name, list) in _funcs)
+            foreach (var s in list)
+                if (s.Sig is { IsExtern: true }) yield return (name, s.CName);
+    }
+
     public Symbol? LookupFreeFunc(string name)
     {
-        return _funcs.TryGetValue(name, out var l) ? l[^1] : null;
+        if (!_funcs.TryGetValue(name, out var l)) return null;
+        for (int i = l.Count - 1; i >= 0; i--)
+            if (l[i].Sig is not { IsEntry: true }) return l[i];
+        return l[^1];
     }
 
     /// <summary>
@@ -411,7 +421,9 @@ internal sealed class SymbolTable
 
     public IReadOnlyList<Symbol> FuncOverloads(string name)
     {
-        return _funcs.TryGetValue(name, out var l) ? l : [];
+        if (!_funcs.TryGetValue(name, out var l)) return [];
+        var callable = l.Where(s => s.Sig is not { IsEntry: true }).ToList();
+        return callable.Count > 0 ? callable : l;
     }
 
     public bool IsOverloadedMethod(string cls, string method)
