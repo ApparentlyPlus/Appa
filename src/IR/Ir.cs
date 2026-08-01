@@ -9,7 +9,8 @@ using System.Collections.Frozen;
 // one line that can't drift across passes.
 internal static class PrimTypes
 {
-    internal readonly record struct PrimInfo(string CType, bool IsInt, bool IsFloatTy, int Rank);
+    internal readonly record struct PrimInfo(string CType, bool IsInt, bool IsFloatTy, int Rank,
+                                            bool IsUnsigned = false);
 
     private static readonly FrozenDictionary<string, PrimInfo> Table = FrozenDictionary.ToFrozenDictionary(
         new Dictionary<string, PrimInfo>
@@ -17,15 +18,15 @@ internal static class PrimTypes
             ["bool"]    = new("bool",      IsInt: true,  IsFloatTy: false, Rank: 1),
             ["char"]    = new("char",      IsInt: true,  IsFloatTy: false, Rank: 2),
             ["sbyte"]   = new("int8_t",    IsInt: true,  IsFloatTy: false, Rank: 2),
-            ["byte"]    = new("uint8_t",   IsInt: true,  IsFloatTy: false, Rank: 2),
+            ["byte"]    = new("uint8_t",   IsInt: true,  IsFloatTy: false, Rank: 2, IsUnsigned: true),
             ["short"]   = new("int16_t",   IsInt: true,  IsFloatTy: false, Rank: 3),
-            ["ushort"]  = new("uint16_t",  IsInt: true,  IsFloatTy: false, Rank: 3),
+            ["ushort"]  = new("uint16_t",  IsInt: true,  IsFloatTy: false, Rank: 3, IsUnsigned: true),
             ["int"]     = new("int32_t",   IsInt: true,  IsFloatTy: false, Rank: 4),
-            ["uint"]    = new("uint32_t",  IsInt: true,  IsFloatTy: false, Rank: 4),
+            ["uint"]    = new("uint32_t",  IsInt: true,  IsFloatTy: false, Rank: 4, IsUnsigned: true),
             ["int64"]   = new("int64_t",   IsInt: true,  IsFloatTy: false, Rank: 5),
-            ["uint64"]  = new("uint64_t",  IsInt: true,  IsFloatTy: false, Rank: 5),
-            ["usize"]   = new("size_t",    IsInt: true,  IsFloatTy: false, Rank: 5),
-            ["uintptr"] = new("uintptr_t", IsInt: true,  IsFloatTy: false, Rank: 5),
+            ["uint64"]  = new("uint64_t",  IsInt: true,  IsFloatTy: false, Rank: 5, IsUnsigned: true),
+            ["usize"]   = new("size_t",    IsInt: true,  IsFloatTy: false, Rank: 5, IsUnsigned: true),
+            ["uintptr"] = new("uintptr_t", IsInt: true,  IsFloatTy: false, Rank: 5, IsUnsigned: true),
             ["float"]   = new("float",     IsInt: false, IsFloatTy: true,  Rank: 6),
             ["double"]  = new("double",    IsInt: false, IsFloatTy: true,  Rank: 7),
             ["void"]    = new("void",      IsInt: false, IsFloatTy: false, Rank: 0),
@@ -64,6 +65,15 @@ internal static class PrimTypes
         return Table.TryGetValue(name, out var i) ? i.Rank : 4;
     }
 
+    /// <summary>
+    /// True when canonical token is an unsigned integer spelling. These need their own formatting
+    /// path: handing one to a signed printer reinterprets the high bit.
+    /// </summary>
+    public static bool IsUnsignedCanon(string canon)
+    {
+        return Table.TryGetValue(canon, out var i) && i.IsUnsigned;
+    }
+
     public static int IntBits(string canon)
     {
         return canon switch
@@ -90,9 +100,10 @@ internal abstract record IrType
 
     public abstract string MangledName { get; }
 
-    public virtual bool IsNumeric => false;
-    public virtual bool IsFloat   => false;
-    public virtual bool IsChar    => false;
+    public virtual bool IsNumeric  => false;
+    public virtual bool IsFloat    => false;
+    public virtual bool IsChar     => false;
+    public virtual bool IsUnsigned => false;
     public virtual bool IsString  => false;
     public virtual bool IsVoid    => false;
     public virtual bool IsError   => false;
@@ -140,6 +151,7 @@ internal record IrPrimType(string CName) : IrType
     private readonly bool _isNum = PrimTypes.IsIntCanon(CName);
     private readonly bool _isFloat = PrimTypes.IsFloat(CName);
     private readonly bool _isChar = CName == "char";
+    private readonly bool _isUnsig = PrimTypes.IsUnsignedCanon(CName);
 
     public override string ToCType()
     {
@@ -150,6 +162,7 @@ internal record IrPrimType(string CName) : IrType
     public override bool IsNumeric => _isNum;
     public override bool IsFloat => _isFloat;
     public override bool IsChar => _isChar;
+    public override bool IsUnsigned => _isUnsig;
 }
 
 internal record IrClassRef(string ClassName) : IrType
@@ -213,11 +226,6 @@ internal record IrArrayType(IrType Elem, int Size) : IrType
     }
 
     public override string MangledName => $"Arr_{Elem.MangledName}_{Size}";
-
-    public static string Mangle(IrType t)
-    {
-        return t.MangledName;
-    }
 }
 
 internal record IrResultType(IrType Inner) : IrType

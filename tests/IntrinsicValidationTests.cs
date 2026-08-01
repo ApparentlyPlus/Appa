@@ -3,7 +3,7 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// Coverage for Pipeline.ValidateIntrinsics - the ARC runtime contract check. It lives at the CLI
+/// Coverage for Pipeline.ValidateIntrinsics, the ARC runtime contract check. It lives at the CLI
 /// layer, not BuildModule (which has to work without stdlib), so these drive
 /// it the way RunBuild does: check a source, then run the validator over the module.
 /// </summary>
@@ -46,7 +46,7 @@ public class IntrinsicValidationTests
     }
 
     [Fact]
-    public void MissingArcBindingsCarryHints()
+    public void NoArcBindingsBlamesBuild()
     {
         var d = Assert.Single(ValidateOf("""
             class Box { int v; }
@@ -55,7 +55,22 @@ public class IntrinsicValidationTests
 
         Assert.NotEmpty(d.Hints);
         Assert.Contains(d.Hints, h => h.Contains("whole set"));
+        Assert.Contains(d.Hints, h => h.Contains("import a libgata module"));
+        Assert.DoesNotContain(d.Hints, h => h.Contains("standard library is incomplete"));
+    }
+
+    [Fact]
+    public void PartialArcBlamesLibrary()
+    {
+        var d = Assert.Single(ValidateOf("""
+            @intrinsic(alloc) @extern void* func alloc(usize n);
+            @intrinsic(retain) @extern void* func retain(void* p);
+            class Box { int v; }
+            realm kernel { entry func Main() { let Box b = new Box(); } }
+            """));
+
         Assert.Contains(d.Hints, h => h.Contains("standard library is incomplete"));
+        Assert.DoesNotContain(d.Hints, h => h.Contains("import a libgata module"));
     }
 
     [Fact]
