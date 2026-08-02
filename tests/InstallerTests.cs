@@ -1,0 +1,164 @@
+namespace Appa.Tests;
+
+using Appa;
+
+/// <summary>
+/// The parts of 'appa setup' / 'appa update' that can run without a network or a real install. The
+/// installer had zero test coverage before, which bugged me since everyone runs it first.
+/// of the rest of it exists.
+/// </summary>
+public class InstallerTests
+{
+    private static void Write(string dir, string name, string text = "x")
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(dir, name))!);
+        File.WriteAllText(Path.Combine(dir, name), text);
+    }
+
+    /// <summary>
+    /// libgata and envs are mirrors of the Gata repo, but the sync only ever added files. A module
+    /// deleted or renamed upstream stayed installed forever - and a stale copy still imports and
+    /// still binds whatever @intrinsic roles it declares, so a rename left two claimants for one
+    /// role. Files the download did write must survive untouched.
+    /// </summary>
+    [Fact]
+    public void StaleModulesPruned()
+    {
+        using var root = TempDir.Create("appa-prune-");
+        string dir = root.Combine("libgata");
+        Write(dir, "String.g", "current");
+        Write(dir, "Int.g", "current");
+        Write(dir, "Renamed.g", "stale");
+
+        Installer.PruneStale(dir, [Path.Combine(dir, "String.g"), Path.Combine(dir, "Int.g")]);
+
+        Assert.True(File.Exists(Path.Combine(dir, "String.g")));
+        Assert.True(File.Exists(Path.Combine(dir, "Int.g")));
+        Assert.False(File.Exists(Path.Combine(dir, "Renamed.g")));
+        Assert.Equal("current", File.ReadAllText(Path.Combine(dir, "String.g")));
+    }
+
+    [Fact]
+    public void NonGataFilesKept()
+    {
+        using var root = TempDir.Create("appa-prune-");
+        string dir = root.Combine("libgata");
+        Write(dir, "String.g");
+        Write(dir, "README.md");
+        Write(dir, "notes.txt");
+
+        Installer.PruneStale(dir, [Path.Combine(dir, "String.g")]);
+
+        Assert.True(File.Exists(Path.Combine(dir, "README.md")));
+        Assert.True(File.Exists(Path.Combine(dir, "notes.txt")));
+    }
+
+    [Fact]
+    public void PruneHandlesNesting()
+    {
+        using var root = TempDir.Create("appa-prune-");
+        string dir = root.Combine("libgata");
+        Write(dir, Path.Combine("sub", "Kept.g"));
+        Write(dir, Path.Combine("sub", "Gone.g"));
+
+        Installer.PruneStale(dir, [Path.Combine(dir, "sub", "Kept.g")]);
+        Assert.True(File.Exists(Path.Combine(dir, "sub", "Kept.g")));
+        Assert.False(File.Exists(Path.Combine(dir, "sub", "Gone.g")));
+
+        Installer.PruneStale(root.Combine("does-not-exist"), []);
+    }
+
+    [Fact]
+    public void EmptySetRemovesAll()
+    {
+        using var root = TempDir.Create("appa-prune-");
+        string dir = root.Combine("libgata");
+        Write(dir, "A.g");
+        Write(dir, "B.g");
+
+        Installer.PruneStale(dir, []);
+
+        Assert.Empty(Directory.GetFiles(dir, "*.g"));
+    }
+
+    [Theory]
+    [InlineData(typeof(System.Net.Http.HttpRequestException), "network")]
+    [InlineData(typeof(TaskCanceledException), "network")]
+    [InlineData(typeof(UnauthorizedAccessException), "permissions")]
+    [InlineData(typeof(System.IO.InvalidDataException), "corrupt")]
+    public void SetupFailuresAdvised(Type exceptionType, string expectedHint)
+    {
+        var ex = (Exception)Activator.CreateInstance(exceptionType)!;
+        Assert.True(Installer.IsExpectedSetupFailure(ex), $"{exceptionType.Name} should not reach the internal-error net");
+        Assert.Contains(expectedHint, Installer.SetupFailureHint(ex));
+        // Whatever went wrong, the install is half-written and re-running is the recovery.
+        Assert.Contains("appa setup", Installer.SetupFailureHint(ex));
+    }
+
+    [Fact]
+    public void RateLimitPointsAtToken()
+    {
+        var ex = new InvalidOperationException("GitHub API rate limit exhausted; reset is 42 minutes away");
+        Assert.True(Installer.IsExpectedSetupFailure(ex));
+        Assert.Contains("GITHUB_TOKEN", Installer.SetupFailureHint(ex));
+    }
+
+    [Fact]
+    public void UnexpectedFailureNotInstall() =>
+        Assert.False(Installer.IsExpectedSetupFailure(new NullReferenceException()));
+
+    /// <summary>
+    /// GitHub's archive zips wrap everything in a single "repo-branch/" folder that the install must
+    /// flatten away, and only the top-level directories inside it are the template. Untested until
+    /// now, and it deletes the existing template before extracting, so getting the shape wrong loses
+    /// the installed one.
+    /// </summary>
+    [Fact]
+    public void ExtractFlattensWrapper()
+    {
+        using var root = TempDir.Create("appa-tmpl-");
+        string staging = root.Combine("make");
+        Directory.CreateDirectory(Path.Combine(staging, "GatOS-appa-template", "src", "kernel"));
+        Directory.CreateDirectory(Path.Combine(staging, "GatOS-appa-template", "targets"));
+        File.WriteAllText(Path.Combine(staging, "GatOS-appa-template", "src", "kernel", "main.c"), "kernel");
+        File.WriteAllText(Path.Combine(staging, "GatOS-appa-template", "targets", "linker.ld"), "link");
+        File.WriteAllText(Path.Combine(staging, "GatOS-appa-template", "README.md"), "loose");
+
+        string zip = root.Combine("t.zip");
+        System.IO.Compression.ZipFile.CreateFromDirectory(staging, zip);
+
+        string dest = root.Combine("template");
+        Directory.CreateDirectory(dest);
+        File.WriteAllText(Path.Combine(dest, "stale.txt"), "from a previous install");
+
+        Installer.ExtractTemplate(zip, dest);
+
+        Assert.Equal("kernel", File.ReadAllText(Path.Combine(dest, "src", "kernel", "main.c")));
+        Assert.Equal("link", File.ReadAllText(Path.Combine(dest, "targets", "linker.ld")));
+        // The wrapper folder is flattened away instead of kept as a level.
+        Assert.False(Directory.Exists(Path.Combine(dest, "GatOS-appa-template")));
+        // Only directories are taken, and the previous install is replaced whole.
+        Assert.False(File.Exists(Path.Combine(dest, "README.md")));
+        Assert.False(File.Exists(Path.Combine(dest, "stale.txt")));
+    }
+
+    [Fact]
+    public void ExtractAcceptsUnwrapped()
+    {
+        using var root = TempDir.Create("appa-tmpl-");
+        string staging = root.Combine("make");
+        Directory.CreateDirectory(Path.Combine(staging, "src"));
+        Directory.CreateDirectory(Path.Combine(staging, "targets"));
+        File.WriteAllText(Path.Combine(staging, "src", "a.c"), "a");
+        File.WriteAllText(Path.Combine(staging, "targets", "b.ld"), "b");
+
+        string zip = root.Combine("t.zip");
+        System.IO.Compression.ZipFile.CreateFromDirectory(staging, zip);
+
+        string dest = root.Combine("template");
+        Installer.ExtractTemplate(zip, dest);
+
+        Assert.Equal("a", File.ReadAllText(Path.Combine(dest, "src", "a.c")));
+        Assert.Equal("b", File.ReadAllText(Path.Combine(dest, "targets", "b.ld")));
+    }
+}
