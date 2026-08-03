@@ -258,4 +258,22 @@ public class ParserDiagnosticsTests
     {
         Assert.IsType<FuncDecl>(SingleFileCompile.Parse(src).Items[0]);
     }
+
+    [Theory]
+    [InlineData("func F() { for (v in xs) { } }")]
+    [InlineData("func F() { for (let v in xs) { } }")]
+    public void ParenForInHints(string src)
+    {
+        var ex = Parse(src);
+        Assert.Contains("without parentheses", ex.Message);
+        Assert.Contains("for x in xs", string.Join(" ", ex.Hints ?? []));
+    }
+
+    [Theory]
+    [InlineData("func F() { for v in xs { } }")]
+    [InlineData("func F() { for (let int i = 0; i < 2; i = i + 1) { } }")]
+    [InlineData("func F() { for (i = 0; i < 2; i = i + 1) { } }")]
+    [InlineData("func F() { for (;;) { } }")]
+    public void ValidLoopFormsParse(string src) =>
+        Assert.NotEmpty(SingleFileCompile.Parse(src).Items);
 }

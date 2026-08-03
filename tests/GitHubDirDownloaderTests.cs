@@ -155,4 +155,48 @@ public class GitHubDirDownloaderTests
                 new Dictionary<string, string> { ["envs/"] = root }, client));
         Assert.Contains("token", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task UnmatchedPrefixErrors()
+    {
+        var handler = new FakeGitHubHandler();
+        handler.On(u => u.Contains("/git/trees/"), _ => Json("""
+            {"truncated": false, "tree": [
+                {"path": "stdlib/String.g", "type": "blob"}
+            ]}
+            """));
+        using var client = new HttpClient(handler);
+        using var root = TempDir.Create("appa-ghdl-");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            GitHubDirDownloader.DownloadDirectoriesAsync("Owner", "Repo", "main",
+                new Dictionary<string, string> { ["libgata/"] = root.Combine("libgata") }, client));
+        Assert.Contains("libgata/", ex.Message);
+        Assert.Contains("nothing was installed", ex.Message);
+    }
+
+    [Fact]
+    public async Task ReportsWritesPerPrefix()
+    {
+        var handler = new FakeGitHubHandler();
+        handler.On(u => u.Contains("/git/trees/"), _ => Json("""
+            {"truncated": false, "tree": [
+                {"path": "libgata/String.g", "type": "blob"},
+                {"path": "libgata/Int.g", "type": "blob"},
+                {"path": "envs/env.hosted.g", "type": "blob"}
+            ]}
+            """));
+        handler.On(u => u.Contains("raw.githubusercontent.com"),
+            _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("x") });
+
+        using var client = new HttpClient(handler);
+        using var root = TempDir.Create("appa-ghdl-");
+        var written = await GitHubDirDownloader.DownloadDirectoriesAsync("Owner", "Repo", "main",
+            new Dictionary<string, string>
+            { ["libgata/"] = root.Combine("libgata"), ["envs/"] = root.Combine("envs") }, client);
+
+        Assert.Equal(2, written["libgata/"].Count);
+        Assert.Single(written["envs/"]);
+        Assert.Contains(written["libgata/"], p => p.EndsWith("Int.g"));
+    }
 }
