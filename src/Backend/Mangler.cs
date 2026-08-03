@@ -93,6 +93,7 @@ internal static class Mangler
     {
         _genericInfo.Clear();
         _genericTemplates.Clear();
+        _genericArity.Clear();
         _genericFailed.Clear();
     }
 
@@ -143,9 +144,32 @@ internal static class Mangler
     [ThreadStatic] private static HashSet<string>? _genericTemplatesTls;
     private static HashSet<string> _genericTemplates => _genericTemplatesTls ??= [];
 
-    public static void RegisterGenericTemplate(string baseName)
+    // How many type parameters each registered template takes, which is what lets a mangled
+    // instance name be split back into its base and arguments.
+    [ThreadStatic] private static Dictionary<string, int>? _genericArityTls;
+    private static Dictionary<string, int> _genericArity => _genericArityTls ??= [];
+
+    public static void RegisterGenericTemplate(string baseName, int arity = 1)
     {
         _genericTemplates.Add(baseName);
+        _genericArity[baseName] = arity;
+    }
+
+    public static bool TrySplitInstance(string mangled, out string baseName, out string[] args)
+    {
+        baseName = ""; args = [];
+        for (int i = mangled.IndexOf('_'); i > 0; i = mangled.IndexOf('_', i + 1))
+        {
+            string candidate = mangled[..i];
+            if (!_genericArity.TryGetValue(candidate, out int arity)) continue;
+            string rest = mangled[(i + 1)..];
+            if (rest.Length == 0) continue;
+            if (arity == 1) { baseName = candidate; args = [rest]; return true; }
+            var parts = rest.Split('_');
+            if (parts.Length != arity) continue;
+            baseName = candidate; args = parts; return true;
+        }
+        return false;
     }
 
     public static bool IsGenericTemplate(string baseName) => _genericTemplates.Contains(baseName);
@@ -302,6 +326,20 @@ internal static class Mangler
     public static string ThreadEntry(string full)
     {
         return $"gata_{full}_main";
+    }
+
+    public static string ProcessVar(string procFull, string name)
+    {
+        return $"gata_{Sanitize(procFull)}_state_{Sanitize(name)}";
+    }
+
+    /// <summary>
+    /// The C name of the generated function that assigns a process's variables their initial values.
+    /// External linkage: the launcher lives in its own translation unit.
+    /// </summary>
+    public static string ProcessStateInit(string procFull)
+    {
+        return $"gata_{Sanitize(procFull)}_state_init";
     }
 
     public static string Enum(string name)

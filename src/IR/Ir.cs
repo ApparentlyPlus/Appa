@@ -312,6 +312,8 @@ internal record IrEnumConst(string EnumName, string Member) : IrExpr(new IrEnumT
 
 internal record IrVar(string Name, IrType T, bool IsRef = false) : IrExpr(T);
 
+internal record IrGlobal(string CName, IrType T) : IrExpr(T);
+
 internal record IrSelfExpr(string ClassName) : IrExpr(new IrClassRef(ClassName));
 
 internal record IrFieldLoad(IrExpr Obj, string Field, IrType FieldType) : IrExpr(FieldType);
@@ -543,7 +545,22 @@ internal record IrClass(
     bool Keep = false
 );
 
-internal record IrProcess(string Name, string Mode, List<IrThread> Threads);
+/// <summary>
+/// A process declaration grouping one or more threads.
+/// </summary>
+internal record IrProcess(string Name, string Mode, List<IrThread> Threads)
+{
+    public List<IrProcessVar> State { get; init; } = [];
+
+    /// <summary>
+    /// Generated function assigning every variable its initial value, or null when the process has
+    /// none. The launcher calls it after creating the process and before spawning any thread, which is
+    /// what makes "initialised before first read" an invariant we enforce, not wishful thinking.
+    /// </summary>
+    public IrFunction? StateInit { get; init; }
+}
+
+internal record IrProcessVar(string Name, string CName, IrType Type);
 
 /// <summary>
 /// A single thread within a process, with a fully-qualified name and optional entry function.

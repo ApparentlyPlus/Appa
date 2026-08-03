@@ -1,7 +1,5 @@
 namespace Appa;
 
-using System.Runtime.InteropServices;
-
 internal abstract class IrRewriter
 {
     public IrModule Run(IrModule m)
@@ -49,24 +47,18 @@ internal abstract class IrRewriter
     private IrProcess RewriteProcess(IrProcess p)
     {
         var threads = MapThreads(p.Threads);
-        return ReferenceEquals(threads, p.Threads) ? p : p with { Threads = threads };
+        var init = p.StateInit is { Body: { } b } si ? si with { Body = RewriteBlock(b) } : p.StateInit;
+        return ReferenceEquals(threads, p.Threads) && ReferenceEquals(init, p.StateInit)
+            ? p
+            : p with { Threads = threads, StateInit = init };
     }
 
-    private IrBlock RewriteBlock(IrBlock b)
-    {
-        return (IrBlock)RewriteStmt(b);
-    }
+    private IrBlock RewriteBlock(IrBlock b) => (IrBlock)RewriteStmt(b);
 
     // Override points
-    protected virtual IrExpr RewriteExpr(IrExpr e)
-    {
-        return MapExpr(e);
-    }
+    protected virtual IrExpr RewriteExpr(IrExpr e) => MapExpr(e);
 
-    protected virtual IrStmt RewriteStmt(IrStmt s)
-    {
-        return MapStmt(s);
-    }
+    protected virtual IrStmt RewriteStmt(IrStmt s) => MapStmt(s);
 
     // Default structural recursion
     protected IrExpr MapExpr(IrExpr e)
@@ -406,31 +398,20 @@ internal abstract class IrRewriter
     {
         if (xs.Count == 0) return xs;
 
+        // stays null until the first element that actually changes
         List<T>? result = null;
-        var span = CollectionsMarshal.AsSpan(xs);
-        for (int i = 0; i < span.Length; i++)
+        for (int i = 0; i < xs.Count; i++)
         {
-            var orig = span[i];
-            var rewritten = f(orig);
-            if (!ReferenceEquals(orig, rewritten))
-            {
-                if (result == null)
-                {
-                    result = new List<T>(xs.Count);
-                    for (int j = 0; j < i; j++) result.Add(span[j]);
-                }
-                result.Add(rewritten);
-            }
-            else
-            {
-                result?.Add(orig);
-            }
+            var y = f(xs[i]);
+            if (result == null && !ReferenceEquals(y, xs[i]))
+                result = xs.GetRange(0, i);
+            result?.Add(y);
         }
         return result ?? xs;
     }
 
     // Cached element rewriter delegates so MapList doesn't allocate on every pass we run.
-    // delegate on every list it walks; virtual dispatch to a subclass override still applies.
+    // delegate on every list it walks. Virtual dispatch to a subclass override still applies.
     private readonly Func<IrExpr, IrExpr> _fExpr;
     private readonly Func<IrStmt, IrStmt> _fStmt;
     private readonly Func<IrSwitchCase, IrSwitchCase> _fCase;
