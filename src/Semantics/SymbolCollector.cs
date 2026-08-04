@@ -18,6 +18,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
     private readonly HashSet<string> _fnSigs = [];
     private readonly HashSet<(string File, string Sig)>  _privFnSigs  = [];
     private readonly HashSet<string> _extFuncs = [];
+    private readonly Dictionary<string, string> _extShapes = [];
     private readonly HashSet<string> _preStructs = [];
     private readonly HashSet<string> _opaqueCls = [];
 
@@ -296,7 +297,21 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
             _extFuncs.Add(ed.Name);
         }
         var sig = new MethodSig(ed.ReturnType, [.. ed.Params], true, false, false, [], IsExtern: true);
+
+        string shape = ExternShape(ed);
+        if (_extShapes.TryGetValue(ed.Name, out var first) && first != shape)
+            diag.Error(Codes.DuplicateName, file, ed.Span,
+                $"'{Mangler.DisplayName(ed.Name)}' is already declared '@extern' with a different signature",
+                [$"the other declaration reads '{first}'",
+                 "an '@extern' names one C symbol, so every declaration of it has to describe the same function"]);
+        _extShapes.TryAdd(ed.Name, shape);
         _sym.RegisterFreeFunc(ed.Name, sig, file);
         BindIntrinsics(ed.Annotations, ed.Name, file, ed.Span, allowShadows: true);
+    }
+
+    private static string ExternShape(ExternFuncDecl ed)
+    {
+        var ps = string.Join(", ", ed.Params.Select(p => (p.IsRef ? "ref " : "") + p.Type.ToSpecString()));
+        return $"{ed.ReturnType?.ToSpecString() ?? "void"} func {ed.Name}({ps})";
     }
 }

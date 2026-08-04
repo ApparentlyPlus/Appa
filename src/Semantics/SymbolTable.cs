@@ -254,7 +254,7 @@ internal sealed class SymbolTable
         }
         foreach (var (name, list) in _funcs)
         {
-            bool ov = list.Count > 1;
+            bool ov = FuncOverloads(name).Count > 1;
             var span = CollectionsMarshal.AsSpan(list);
             for (int i = 0; i < span.Length; i++)
             {
@@ -421,11 +421,22 @@ internal sealed class SymbolTable
         return _methods.TryGetValue(new(cls, method), out var l) ? l : [];
     }
 
+    public IReadOnlyList<Symbol> FuncDeclarations(string name)
+    {
+        return _funcs.TryGetValue(name, out var l) ? l : [];
+    }
+
     public IReadOnlyList<Symbol> FuncOverloads(string name)
     {
         if (!_funcs.TryGetValue(name, out var l)) return [];
         var callable = l.Where(s => s.Sig is not { IsEntry: true }).ToList();
-        return callable.Count > 0 ? callable : l;
+        if (callable.Count == 0) callable = [.. l];
+        if (callable.Count > 1)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            callable = [.. callable.Where(s => s.CName.Length == 0 || seen.Add(s.CName))];
+        }
+        return callable;
     }
 
     public bool IsOverloadedMethod(string cls, string method)
