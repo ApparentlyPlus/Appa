@@ -391,7 +391,7 @@ public class WarningDiagnosticsTests
 
     [Theory]
     [InlineData("private")]
-    [InlineData("public")]
+    [InlineData("")]   // no modifier: the visible-to-importers case, which 'public' cannot spell
     public void InstancesUseOwnName(string vis)
     {
         var (diag, module) = SingleFileCompile.Check(
