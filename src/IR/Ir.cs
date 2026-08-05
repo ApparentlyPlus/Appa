@@ -620,12 +620,13 @@ internal record IrModule(
     List<IrUnion> Unions
 )
 {
-    // Realms come from the environment's @preamble targets. Computed per access rather than
-    // cached, since ResolveTop populates NativeBlocks on this instance after the constructor ran.
-    public bool HasKernelRealm => NativeBlocks.Any(nb =>
+    private bool? _hasK;
+    private bool? _hasU;
+
+    public bool HasKernelRealm => _hasK ??= NativeBlocks.Any(nb =>
         nb.Vis == Visibility.Kernel && nb.Section is NativeSection.Preamble or NativeSection.Boot);
 
-    public bool HasUserRealm => NativeBlocks.Any(nb =>
+    public bool HasUserRealm => _hasU ??= NativeBlocks.Any(nb =>
         nb.Vis == Visibility.User && nb.Section == NativeSection.Preamble);
 
     // Unions by name, built on first ask.
