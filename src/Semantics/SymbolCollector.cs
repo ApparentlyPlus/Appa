@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace Appa;
 
 internal record CollectionResult(SymbolTable Sym, HashSet<string> HasInit, HashSet<string> PreDefinedStructs,
@@ -12,11 +10,12 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
     private readonly HashSet<string> _types = [];
     private readonly Dictionary<string, HashSet<string>> _fldNames = [];
     private readonly Dictionary<string, HashSet<string>> _mthNames = [];
-    private readonly Dictionary<string, HashSet<string>> _mthSigs = [];
-    private readonly Dictionary<string, HashSet<string>> _opSigs = [];
+    private readonly Dictionary<string, HashSet<SignatureKey>> _mthSigs = [];
+    private readonly Dictionary<string, HashSet<SignatureKey>> _asSigs = [];
+    private readonly Dictionary<string, HashSet<(string Op, int Arity)>> _opSigs = [];
     private readonly HashSet<string> _funcs = [];
-    private readonly HashSet<string> _fnSigs = [];
-    private readonly HashSet<(string File, string Sig)>  _privFnSigs  = [];
+    private readonly HashSet<(SignatureKey Sig, bool IsEntry)> _fnSigs = [];
+    private readonly HashSet<(string File, SignatureKey Sig)> _privFnSigs = [];
     private readonly HashSet<string> _extFuncs = [];
     private readonly Dictionary<string, string> _extShapes = [];
     private readonly HashSet<string> _preStructs = [];
@@ -24,10 +23,8 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
 
     public CollectionResult Collect(List<(string path, Program prog)> programs)
     {
-        var span = CollectionsMarshal.AsSpan(programs);
-        for (int i = 0; i < span.Length; i++)
+        foreach (var (path, prog) in programs)
         {
-            var (path, prog) = span[i];
             foreach (var item in prog.Items) P1Top(item, path);
         }
         _sym.AssignCNames();
@@ -149,6 +146,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
         var methodNames = _mthNames.TryGetValue(cd.Name, out var ms) ? ms : (_mthNames[cd.Name] = []);
         var methodSigs = _mthSigs.TryGetValue(cd.Name, out var ss)  ? ss : (_mthSigs[cd.Name]  = []);
         var operatorSigs = _opSigs.TryGetValue(cd.Name, out var os) ? os : (_opSigs[cd.Name] = []);
+        var asConversions = _asSigs.TryGetValue(cd.Name, out var cs) ? cs : (_asSigs[cd.Name] = []);
 
         foreach (var m in cd.Members)
         {
@@ -174,7 +172,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
                     if ((fd.Modifiers & Modifiers.Public) == 0) _sym.PrivateMembers.Add(new(cd.Name, fd.Name));
                     break;
                 case MethodDecl md:
-                    string mSigKey = md.Name + "/" + Mangler.OverloadSuffix(md.Params);
+                    var mSigKey = SignatureKey.Of(md.Name, md.Params);
                     if (fieldNames.Contains(md.Name))
                     {
                         diag.Error(Codes.DuplicateName, file, md.Span,
@@ -208,13 +206,12 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
                     break;
                 case OperatorDecl od:
                 {
-                    TypeSpec retType = od.ReturnType
-                        ?? new NamedSpec(OperatorRules.DefaultReturn(od.Op, cd.Name), od.Span);
+                    TypeSpec retType = od.ReturnType ?? new NamedSpec(OperatorRules.DefaultReturn(od.Op, cd.Name), od.Span);
 
-                    string opSigKey = od.Op == "as" && od.Params.Length == 1
-                        ? "as/param/" + od.Params[0].Type.ToSpecString()
-                        : od.Op + "/" + od.Params.Length;
-                    if (!operatorSigs.Add(opSigKey))
+                    bool fresh = od.Op == "as" && od.Params.Length == 1
+                        ? asConversions.Add(SignatureKey.Of("as", od.Params))
+                        : operatorSigs.Add((od.Op, od.Params.Length));
+                    if (!fresh)
                     {
                         diag.Error(Codes.DuplicateName, file, od.Span,
                             od.Op == "as" && od.Params.Length == 1
@@ -243,7 +240,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
         var sig = new MethodSig(fd.ReturnType, [.. fd.Params], true, fd.Throws, fd.IsEntry, [.. fd.Annotations]);
         if ((fd.Modifiers & Modifiers.Private) != 0)
         {
-            if (!_privFnSigs.Add((file, fd.Name + "/" + Mangler.OverloadSuffix(fd.Params))))
+            if (!_privFnSigs.Add((file, SignatureKey.Of(fd.Name, fd.Params))))
             {
                 diag.Error(Codes.DuplicateName, file, fd.Span,
                     $"private function '{Mangler.DisplayName(fd.Name)}' is already declared in this file with the same parameter types");
@@ -254,7 +251,7 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
             return;
         }
 
-        if (!_fnSigs.Add(fd.Name + "/" + Mangler.OverloadSuffix(fd.Params) + (fd.IsEntry ? "/entry" : "")))
+        if (!_fnSigs.Add((SignatureKey.Of(fd.Name, fd.Params), fd.IsEntry)))
         {
             diag.Error(Codes.DuplicateName, file, fd.Span,
                 $"function '{Mangler.DisplayName(fd.Name)}' is already declared with the same parameter types");
@@ -284,8 +281,6 @@ internal sealed class SymbolCollector(DiagnosticBag diag)
 
     private void P1Extern(ExternFuncDecl ed, string file)
     {
-        // Re-declaring the same extern across files is harmless; clashing with a
-        // defined Gata function isn't.
         if (_funcs.Contains(ed.Name))
         {
             if (!_extFuncs.Contains(ed.Name))

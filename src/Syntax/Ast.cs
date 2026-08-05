@@ -19,7 +19,7 @@ internal record Program(TopLevel[] Items)
 
 /// <summary>
 /// A generic instantiation site found during parsing, telling the Monomorphizer which concrete
-/// copies to stamp. Args is mangled ("int"); ArgSpecs keeps the same arguments unflattened, so
+/// copies to stamp. Args is mangled ("int"). ArgSpecs keeps the same arguments unflattened, so
 /// substituting inside them stays structural (not string surgery).
 /// </summary>
 internal record GenericUse(string Base, string[] Args, TextSpan Span, NamedSpec[]? ArgSpecs = null)
@@ -68,16 +68,16 @@ internal record ClassDecl(string Name, string[] GenericParams, Annotation[] Anno
 internal record ContextDecl(Realm Kind, TopLevel[] Items, TextSpan Span) : TopLevel(Span);
 
 /// <summary>
-/// A free function declaration. GenericParams empty = ordinary function; non-empty = generic
+/// A free function declaration. GenericParams empty = ordinary function. Non-empty = generic
 /// template monomorphized per call site with type arguments inferred from the argument types.
-/// IsEntry marks it as a thread entry point; Throws means it may propagate a Result error.
+/// IsEntry marks it as a thread entry point. Throws means it may propagate a Result error.
 /// </summary>
 internal record FuncDecl(Modifiers Modifiers, Annotation[] Annotations, TypeSpec? ReturnType,
                 string Name, string[] GenericParams, Param[] Params,
                 bool IsEntry, bool Throws, MethodBody Body, TextSpan Span) : TopLevel(Span);
 
 /// <summary>
-/// A process declaration is pure deployment topology. A process is a named bag of threads; it
+/// A process declaration is pure deployment topology. A process is a named bag of threads. It
 /// holds no logic of its own. Mode is the deployment mode ("foreground" or "background").
 /// </summary>
 internal record ProcessDecl(string Name, string Mode, ThreadDecl[] Threads, TextSpan Span) : TopLevel(Span)
@@ -86,9 +86,9 @@ internal record ProcessDecl(string Name, string Mode, ThreadDecl[] Threads, Text
 }
 
 /// <summary>
-/// A variable belonging to a process, not an inner scope: one instance, shared by every thread of
-/// that process, initialised once before any of them is spawned and living as long as the process
-/// does.
+/// A variable belonging to a process, not an inner scope: one instance, shared by
+/// every thread of that process, initialised once before any of them is spawned and living as long
+/// as the process does.
 /// </summary>
 internal record ProcessVarDecl(string Name, TypeSpec Type, Expr? Init, TextSpan Span) : TopLevel(Span);
 
@@ -101,20 +101,20 @@ internal record ExternFuncDecl(TypeSpec? ReturnType, string Name, Param[] Params
 
 /// <summary>
 /// native type Name { C body }. It registers a C struct as a named Gata type. The CBody is emitted
-/// verbatim as a typedef; the name becomes resolvable in type positions.
+/// verbatim as a typedef. The name becomes resolvable in type positions.
 /// </summary>
 internal record NativeTypeDecl(string Name, string CBody, TextSpan Span, Annotation[]? Annotations = null) : TopLevel(Span);
 
 /// <summary>
 /// enum Name { A, B = 2, C } is a distinct integer-backed type with named members. Members may
-/// carry explicit integer values; unspecified members follow C's increment rule.
+/// carry explicit integer values. Unspecified members follow C's increment rule.
 /// </summary>
 internal record EnumDecl(string Name, EnumMember[] Members, TextSpan Span, Annotation[]? Annotations = null) : TopLevel(Span);
 
 internal record EnumMember(string Name, Expr? Value, TextSpan Span);
 
 /// <summary>
-/// A tagged union; each variant carries named fields or no payload, lowered to a tag enum plus a C
+/// A tagged union. Each variant carries named fields or no payload, lowered to a tag enum plus a C
 /// union. GenericParams is non-empty for a template, which the Monomorphizer replaces with one
 /// stamped UnionDecl per instantiation.
 /// </summary>
@@ -148,21 +148,21 @@ internal record PreambleAnnotation(string Target, TextSpan Span) : Annotation;
 
 /// <summary>
 /// @keep: exempts a class or free function from dead-code elimination and dense renaming. Use when
-/// native code references the Gata-mangled name directly and the compiler can't see that reference
-/// through static analysis.
+/// native code references the Gata-mangled name directly and the compiler can't see that
+/// reference through static analysis.
 /// </summary>
 internal record KeepAnnotation(TextSpan Span) : Annotation;
 
 /// <summary>
 /// @shadows: declares that this scoped declaration deliberately displaces one of the same name
-/// from an enclosing scope. Shadowing is legal but never silent - unmarked, it is a hard error, so
+/// from an enclosing scope. Shadowing is legal but never silent. Unmarked, it is a hard error, so
 /// a name changing meaning is always something the programmer wrote down.
 /// </summary>
 internal record ShadowsAnnotation(TextSpan Span) : Annotation;
 
 /// <summary>
 /// @builtin(name): binds a class or native type declaration to a named compiler builtin type slot
-/// (eg. "String", "Process", "Thread"), the same way @intrinsic binds a role - the compiler never
+/// (eg. "String", "Process", "Thread"), the same way @intrinsic binds a role. The compiler never
 /// hardcodes these names, it resolves them from this declaration.
 /// </summary>
 internal record BuiltinAnnotation(string Name, TextSpan Span) : Annotation;
@@ -178,9 +178,9 @@ internal record FieldsBlock(NativeBody Body, TextSpan Span) : ClassMember(Span);
 internal record FieldDecl(Modifiers Modifiers, TypeSpec? Type, string Name, TextSpan Span, Expr? Init = null) : ClassMember(Span);
 
 /// <summary>
-/// A method declaration inside a class or module. IsEntry marks it as a thread entry point; Throws
+/// A method declaration inside a class or module. IsEntry marks it as a thread entry point. Throws
 /// means it participates in the Result error-propagation protocol. GenericParams empty = ordinary
-/// method; non-empty = generic, monomorphized per call site like a generic free function.
+/// method. Non-empty = generic, monomorphized per call site like a generic free function.
 /// </summary>
 internal record MethodDecl(Modifiers Modifiers, Annotation[] Annotations, TypeSpec? ReturnType,
                   string Name, string[] GenericParams, Param[] Params, bool IsEntry, bool Throws,
@@ -220,7 +220,7 @@ internal record EntryFuncDecl(Modifiers Modifiers, TypeSpec? ReturnType, Param[]
 #region Type specifiers
 
 /// <summary>
-/// Structured type specifier. The parser builds it once; every later pass walks it structurally.
+/// Structured type specifier. The parser builds it once. Every later pass walks it structurally.
 /// ToSpecString() reproduces the legacy flat spelling used for mangling and duplicate-signature
 /// keys, so emitted C names stay byte identical.
 /// </summary>
@@ -253,15 +253,34 @@ internal sealed record NamedSpec(string Name, NamedSpec[] Args, TextSpan Span) :
     /// </summary>
     public string[]? Scope { get; init; }
 
-    public string Mangled
+    // Read at least thirteen times per spec in the resolver alone, plus the parser, the binder, the
+    // monomorphizer and the symbol table.
+    private string? _mangled;
+
+    public string Mangled => _mangled ??= Flatten(Name, Args);
+
+    /// <summary>
+    /// Flattens a name and its type arguments the way the rest of the compiler identifies the type:
+    /// Base, or Base_Arg1_Arg2. Static so a caller already holding the parts need not build a spec
+    /// just to reach the property.
+    /// </summary>
+    public static string Flatten(string name, NamedSpec[] args)
     {
-        get
-        {
-            if (Args.Length == 0) return Name;
-            var sb = new System.Text.StringBuilder(Name);
-            foreach (var a in Args) sb.Append('_').Append(a.Mangled);
-            return sb.ToString();
-        }
+        if (args.Length == 0) return name;
+        var parts = new string[args.Length];
+        for (int i = 0; i < args.Length; i++) parts[i] = args[i].Mangled;
+        return Mangler.GenericInstance(name, parts);
+    }
+
+    /// <summary>
+    /// Copies everything but the memoized spelling, which the record's own copy constructor would
+    /// carry across a 'with' that changed the very fields it was composed from.
+    /// </summary>
+    private NamedSpec(NamedSpec other) : base(other)
+    {
+        Name = other.Name;
+        Args = other.Args;
+        Scope = other.Scope;
     }
 
     public override string ToSpecString() => Mangled;
@@ -303,7 +322,7 @@ internal sealed record FuncSpec(TypeSpec[] Params, TypeSpec Ret, TextSpan Span) 
 #region Parameters
 
 /// <summary>
-/// A function or method parameter. IsRef = true means the argument is passed by reference; the
+/// A function or method parameter. IsRef = true means the argument is passed by reference. The
 /// call site must supply an lvalue prefixed with ref.
 /// </summary>
 internal record Param(TypeSpec Type, string Name, TextSpan Span, bool IsRef = false);
@@ -326,7 +345,7 @@ internal enum UnOp { Not, BitNot, Neg }
 internal enum PostfixOp { Inc, Dec }
 
 /// <summary>
-/// The kind of an assignment operator. Assign is plain '='; the rest are compound forms that
+/// The kind of an assignment operator. Assign is plain '=', and the rest are compound forms that
 /// combine a BinOp with the store, eg. AddAssign for '+='.
 /// </summary>
 internal enum AssignOp { Assign, AddAssign, SubAssign, MulAssign, DivAssign, ModAssign, AndAssign, OrAssign, XorAssign, ShlAssign, ShrAssign }
@@ -357,18 +376,12 @@ internal static class OperatorRules
     /// True for the comparison operators, which must return bool (and whose '=='/'!=' pair is derived
     /// by negation when only one is declared).
     /// </summary>
-    public static bool IsComparison(string op)
-    {
-        return op is "==" or "!=" or "<" or ">" or "<=" or ">=";
-    }
+    public static bool IsComparison(string op) => op is "==" or "!=" or "<" or ">" or "<=" or ">=";
 
     /// <summary>
     /// True for the in-place mutators, which must return void.
     /// </summary>
-    public static bool IsMutator(string op)
-    {
-        return op is "++" or "--";
-    }
+    public static bool IsMutator(string op) => op is "++" or "--";
 
     public static string DefaultReturn(string op, string ownerClass)
     {
@@ -528,15 +541,15 @@ internal record IndexExpr(Expr Object, Expr Index, TextSpan Span) : Expr(Span);
 
 /// <summary>
 /// 'Name[Args]' where a value is expected, as in 'Maybe[int].Found(7)'. With one identifier in the
-/// brackets this is the same tokens as an index, so the parser keeps both readings - Args and
-/// IndexForm - and the resolver picks, knowing what is in scope.
+/// brackets this is the same tokens as an index, so the parser keeps both readings (Args and
+/// IndexForm) and the resolver picks, knowing what is in scope.
 /// </summary>
 internal record GenericTypeRefExpr(string Name, NamedSpec[] Args, Expr? IndexForm, TextSpan Span) : Expr(Span)
 {
-    public string Mangled => new NamedSpec(Name, Args, Span).Mangled;
+    public string Mangled => NamedSpec.Flatten(Name, Args);
 
     /// <summary>
-    /// The reference as written, e.g. Maybe[int] - for diagnostics, which must never show a mangled
+    /// The reference as written, e.g. Maybe[int], for diagnostics, which must never show a mangled
     /// name for a type nobody spelled that way.
     /// </summary>
     public string Written => $"{Name}[{string.Join(", ", Args.Select(a => Mangler.DisplayName(a.Mangled)))}]";
@@ -551,7 +564,7 @@ internal record UnaryExpr(UnOp Op, Expr Operand, TextSpan Span) : Expr(Span);
 internal record PostfixExpr(PostfixOp Op, Expr Operand, TextSpan Span) : Expr(Span);
 
 /// <summary>
-/// Object construction. Args holds constructor arguments for class instantiation; CollectionInit
+/// Object construction. Args holds constructor arguments for class instantiation. CollectionInit
 /// holds the bracketed element list for collection construction.
 /// </summary>
 internal record NewExpr(TypeSpec Type, Expr[] Args, Expr[] CollectionInit, TextSpan Span) : Expr(Span);
@@ -619,7 +632,7 @@ internal record ContinueStmt(TextSpan Span) : Stmt(Span);
 internal record TryCatchStmt(Block Try, Block Catch, TextSpan Span) : Stmt(Span);
 
 /// <summary>
-/// A switch statement. Cases is the list of arms; Default is the optional fallback block. There is
+/// A switch statement. Cases is the list of arms. Default is the optional fallback block. There is
 /// no fallthrough: break and continue inside a case target the enclosing loop.
 /// </summary>
 internal record SwitchStmt(Expr Scrutinee, SwitchCase[] Cases, Block? Default, TextSpan Span) : Stmt(Span);
@@ -649,8 +662,8 @@ internal record ThrowStmt(TextSpan Span) : Stmt(Span);
 
 /// <summary>
 /// `assign expr;` supplies the replacement value for the declaration a `catch` handler is attached
-/// to, then resumes after it. We gave it its own keyword instead of overloading `return`, so it
-/// can never be misread as returning out of the enclosing function.
+/// to, then resumes after it. We gave it its own keyword instead of overloading `return`, so it can never be misread as
+/// returning out of the enclosing function.
 /// </summary>
 internal record AssignValueStmt(Expr Value, TextSpan Span) : Stmt(Span);
 
