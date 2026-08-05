@@ -13,63 +13,72 @@ internal record OutputFile(string Name, string Content);
 internal static class Layout
 {
     /// <summary>
-    /// The C function umain.c generates to create every process and spawn its threads. Named here so
-    /// the collision check can reserve it against a declaration that would take it over.
+    /// The C function generated to create every process and spawn its threads. Named here so the
+    /// collision check can reserve it against a declaration that would take it over.
     /// </summary>
     public const string LauncherName = "uapps";
 
     /// <summary>
-    /// Composes the emitter output into the set of translation-unit files for the build. Kernel-only
-    /// builds produce kmain.c; user-only produce program.c; both produce kmain.c, uproc.c, uproc.h,
-    /// and umain.c with a generated process launcher.
-    /// </summary>
+    /// Composes the emitter output into the set of translation-unit files for the build.
+    /// Kernel-only builds produce kmain.c. User-only produce program.c. Both produce kmain.c,
+    /// uproc.c, uproc.h, and umain.c.
     public static IReadOnlyList<OutputFile> Compose(EmitOutput o, SymbolTable sym)
     {
         // Seed our header generator from a deterministic content hash so rebuilds stay reproducible
         Finesse.Seed(ContentSeed(o));
+
         var files = new List<OutputFile> { new("shared.h", SharedHeader(o)) };
+        bool launch = o.Processes.Count > 0;
 
         if (o.HasKernelRealm && o.HasUserRealm)
         {
             files.Add(new("kmain.c", Concat("kmain.c", o.KernelPreamble, o.KernelTypes, o.KernelFwd, o.KernelFuncs, o.KernelBoot)));
             files.Add(new("uproc.c", Concat("uproc.c", o.UserPreamble, o.UserTypes, o.UserFwd, o.UserFuncs)));
             files.Add(new("uproc.h", UprocHeader(o.Processes)));
-            files.Add(new("umain.c", Launcher(o.Processes, sym)));
+            files.Add(new("umain.c", Launcher(o.Processes, sym, ownUnit: true)));
         }
         else if (o.HasUserRealm)
         {
-            // Hosted (user-only) builds get a generated main() calling the single validated
-            // user-realm entry func, so program.c is actually invocable.
-            string main = o.UserEntryCName is { } cname
-                ? $"int main(void) {{\n    {cname}();\n    return 0;\n}}\n"
-                : "";
-            files.Add(new("program.c", Concat("program.c", o.UserPreamble, o.UserTypes, o.UserFwd, o.UserFuncs, main)));
+            files.Add(new("program.c", Concat("program.c", o.UserPreamble, o.UserTypes, o.UserFwd, o.UserFuncs,
+                launch ? Launcher(o.Processes, sym, ownUnit: false) : "",
+                HostedMain(o.UserEntryCName, launch))));
         }
         else if (o.HasKernelRealm)
         {
-            files.Add(new("kmain.c", Concat("kmain.c", o.KernelPreamble, o.KernelTypes, o.KernelFwd, o.KernelFuncs, o.KernelBoot)));
+            files.Add(new("kmain.c", Concat("kmain.c", o.KernelPreamble, o.KernelTypes, o.KernelFwd, o.KernelFuncs,
+                launch ? Launcher(o.Processes, sym, ownUnit: false) : "", o.KernelBoot)));
         }
         return files;
     }
 
+    /// <summary>
+    /// The generated main() for a hosted build: stashes argc/argv into the gata_argc/gata_argv globals
+    /// an environment's _env_argc/_env_argv can read, then calls the user entry function and/or the
+    /// launcher.
+    /// </summary>
+    private static string HostedMain(string? entryCName, bool launch)
+    {
+        if (entryCName == null && !launch) return "";
+        var w = new CodeWriter();
+        using (w.Block("int main(int argc, char** argv) {"))
+        {
+            w.Line("gata_argc = argc;");
+            w.Line("gata_argv = argv;");
+            if (launch) w.Line($"{LauncherName}();");
+            if (entryCName != null) w.Line($"{entryCName}();");
+            w.Line("return 0;");
+        }
+        return w.ToString();
+    }
+
     private static int ContentSeed(EmitOutput o)
     {
-        string st = o.SharedHeader + o.KernelPreamble + o.KernelTypes + o.KernelFwd + o.KernelFuncs +
-                    o.KernelBoot + o.UserPreamble + o.UserTypes + o.UserFwd + o.UserFuncs;
+        string all = string.Concat(
+            o.SharedHeader, o.KernelPreamble, o.KernelTypes, o.KernelFwd, o.KernelFuncs,
+            o.KernelBoot, o.UserPreamble, o.UserTypes, o.UserFwd, o.UserFuncs);
 
-        int byteCount = System.Text.Encoding.UTF8.GetByteCount(st);
-
-        // we can rent a temporary buffer or use stackalloc if the file is small
-        byte[]? rentedArray = null;
-        Span<byte> byteBuffer = byteCount <= 128 * 1024 ? stackalloc byte[byteCount] 
-            : (rentedArray = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount));
-
-        // We also need a buffer for the hash itself
-        Span<byte> hashBuffer = stackalloc byte[32];
-
-        System.Text.Encoding.UTF8.GetBytes(st, byteBuffer);
-        System.Security.Cryptography.SHA256.HashData(byteBuffer[..byteCount], hashBuffer);
-        return BitConverter.ToInt32(hashBuffer[..4]);
+        byte[] digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(all));
+        return BitConverter.ToInt32(digest, 0);
     }
 
     private static string SharedHeader(EmitOutput o)
@@ -80,17 +89,19 @@ internal static class Layout
         return w.ToString();
     }
 
-    private static string Concat(string name, string s1, string s2, string s3, string s4, string s5 = "")
+    /// <summary>
+    /// Concatenates sections into a single translation unit string with a file header comment. The
+    /// first four are the unit's skeleton and are written whether or not they carry text. Anything
+    /// after them is optional and an empty one contributes nothing, not even a blank line.
+    /// </summary>
+    private static string Concat(string name, string s1, string s2, string s3, string s4, params ReadOnlySpan<string> rest)
     {
         var sb = new System.Text.StringBuilder();
-        sb.Append(Finesse.GenerateKewlHeader(name)).Append('\n')
-          .Append(s1).Append('\n')
-          .Append(s2).Append('\n')
-          .Append(s3).Append('\n')
-          .Append(s4);
-        if (s5.Length > 0)
+        sb.Append(Finesse.GenerateKewlHeader(name)).Append('\n').Append(s1).Append('\n').Append(s2).Append('\n')
+            .Append(s3).Append('\n').Append(s4);
+        foreach (var section in rest)
         {
-            sb.Append('\n').Append(s5);
+            if (section.Length > 0) sb.Append('\n').Append(section);
         }
         return sb.ToString();
     }
@@ -99,16 +110,11 @@ internal static class Layout
     {
         var w = new CodeWriter();
         w.Lines(Finesse.GenerateKewlHeader("uproc.h"), "#pragma once", "");
-        for (int i = 0; i < procs.Count; i++)
+        foreach (var p in procs)
         {
-            var p = procs[i];
-            for (int j = 0; j < p.Threads.Count; j++)
+            foreach (var t in p.Threads)
             {
-                var t = p.Threads[j];
-                if (t.EntryFunc is { } e)
-                {
-                    w.Line($"void {e.CName}(void* arg);");
-                }
+                if (t.EntryFunc != null) w.Line($"void {t.EntryFunc.CName}(void* arg);");
             }
         }
         return w.ToString();
@@ -116,42 +122,44 @@ internal static class Layout
 
     /// <summary>
     /// Builds the userspace launcher that creates processes and spawns their threads through
-    /// environment bindings, so porting the OS is an edit to env.*.g and never to this file. No C name
-    /// is hardcoded here; they come from whatever @intrinsic binds.
+    /// environment bindings, so porting the OS is an edit to env.*.g and never to this file. I didn't hardcode any C
+    /// names here; everything comes from whatever @intrinsic binds.
     /// </summary>
-    private static string Launcher(IReadOnlyList<IrProcess> procs, SymbolTable sym)
+    private static string Launcher(IReadOnlyList<IrProcess> procs, SymbolTable sym, bool ownUnit)
     {
         string procCreate = sym.FloorName(Roles.EnvProcCreate);
         string procHide = sym.FloorName(Roles.EnvProcHide);
         string threadSpawn = sym.FloorName(Roles.EnvThreadSpawn);
 
         var w = new CodeWriter();
-        w.Lines(
-            Finesse.GenerateKewlHeader("umain.c"),
-            "#include \"uproc.h\"",
-            "",
-            "// Topology floor provided by the environment (env.*.g).",
-            $"extern void* {procCreate}(const char* name);",
-            $"extern void  {procHide}(void* proc);",
-            $"extern void  {threadSpawn}(void* proc, const char* name, void (*entry)(void*), int is_user);",
-            "");
+        if (ownUnit)
+        {
+            w.Lines(
+                Finesse.GenerateKewlHeader("umain.c"),
+                "#include \"uproc.h\"",
+                "",
+                "// Topology floor provided by the environment (env.*.g).",
+                $"extern void* {procCreate}(const char* name);",
+                $"extern void  {procHide}(void* proc);",
+                $"extern void  {threadSpawn}(void* proc, const char* name, void (*entry)(void*), int is_user);",
+                "");
+        }
         using (w.Block($"void {LauncherName}(void) {{"))
         {
             for (int i = 0; i < procs.Count; i++)
             {
                 var proc = procs[i];
-                string handle = $"_p{i}";
+                string handle = $"__p{i}";
                 w.Line($"void* {handle} = {procCreate}(\"{proc.Name}\");");
                 if (proc.Mode == "background")
                     w.Line($"{procHide}({handle});");
-                for (int j = 0; j < proc.Threads.Count; j++)
+
+                foreach (var t in proc.Threads)
                 {
-                    var t = proc.Threads[j];
-                    if (t.EntryFunc is { } e)
-                    {
-                        string isUser = e.Vis == Visibility.Kernel ? "0" : "1";
-                        w.Line($"{threadSpawn}({handle}, \"{t.Name}\", {e.CName}, {isUser});");
-                    }
+                    if (t.EntryFunc == null) continue;
+
+                    string isUser = t.EntryFunc.Vis == Visibility.Kernel ? "0" : "1";
+                    w.Line($"{threadSpawn}({handle}, \"{t.Name}\", {t.EntryFunc.CName}, {isUser});");
                 }
             }
         }

@@ -627,6 +627,20 @@ internal record IrModule(
 
     public bool HasUserRealm => NativeBlocks.Any(nb =>
         nb.Vis == Visibility.User && nb.Section == NativeSection.Preamble);
+
+    // Unions by name, built on first ask.
+    private FrozenDictionary<string, IrUnion>? _unions;
+
+    public IrUnion UnionNamed(string name)
+    {
+        if (_unions == null)
+        {
+            var map = new Dictionary<string, IrUnion>(Unions.Count, StringComparer.Ordinal);
+            foreach (var u in Unions) map.TryAdd(u.Name, u);
+            _unions = map.ToFrozenDictionary(StringComparer.Ordinal);
+        }
+        return _unions[name];
+    }
 }
 
 #endregion
