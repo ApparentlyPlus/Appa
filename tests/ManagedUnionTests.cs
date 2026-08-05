@@ -2,8 +2,8 @@ namespace Appa.Tests;
 
 /// <summary>
 /// Execution tests for managed unions. These run the program because every way it breaks still
-/// compiles and prints the right answer - a leak, an over-release, a payload dropped at the wrong
-/// moment - so each prints from a _deinit and the transcript pins the order.
+/// compiles and prints the right answer (a leak, an over-release, a payload dropped at the wrong
+/// moment), so each prints from a _deinit and the transcript pins the order.
 /// </summary>
 public class ManagedUnionTests
 {
@@ -38,7 +38,7 @@ public class ManagedUnionTests
 
     /// <summary>
     /// The ownership sweep. Each section names itself, then whatever it drops appears between that
-    /// line and the next - so the expected output below is a transcript of when every object died,
+    /// line and the next, so the expected output below is a transcript of when every object died,
     /// which is precisely the contract managed unions have to keep.
     /// </summary>
     private const string OwnershipProgram = Prelude + """
@@ -130,7 +130,7 @@ public class ManagedUnionTests
     /// <summary>
     /// The paths where ownership is hardest: a value inside a Result, a throw past a live owner, a
     /// handler supplying a replacement, an early return with a defer, a ternary. The throw-past is
-    /// the sharp one - 'keep' is live when the next call fails.
+    /// the sharp one. 'keep' is live when the next call fails.
     /// </summary>
     private const string ControlFlowProgram = Prelude + """
 
@@ -184,8 +184,6 @@ public class ManagedUnionTests
         }
         """;
 
-    // 'untaken' never appears: a ternary constructs only the arm it evaluates, so the arm not
-    // taken must never be built and therefore never dropped.
     private const string ControlFlowExpected = """
         throws-ok
         held=1
@@ -595,7 +593,7 @@ public class ManagedUnionTests
             }
             """, gata, cc);
 
-        // The program itself must still run to completion - the point is that it leaks, not
+        // The program itself must still run to completion. The point is that it leaks, not
         // that it crashes.
         HostedRun.AssertClean(r);
 
@@ -672,10 +670,6 @@ public class ManagedUnionTests
             """, gata, cc);
 
         HostedRun.AssertClean(r);
-
-        // sum is 0..19 = 190; hits is 20 of every 30 over 200 iterations. 43 built, 42 alive:
-        // slot's original is the one TryGet released before overwriting - 44 would mean the
-        // release was skipped, 41 that the caller's live value was freed.
         Assert.Equal("sum=190 hits=140 find=truefalsetrue or=10,-1 during=42\nlive=0\n", r.Output);
     }
 

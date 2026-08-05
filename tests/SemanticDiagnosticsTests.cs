@@ -44,17 +44,14 @@ public class SemanticDiagnosticsTests
     [Fact]
     public void PostfixOnNonNumeric()
     {
-        AssertError(Codes.TypeMismatch,
-            "realm kernel { entry func Main() { let bool b = true; b++; } }");
+        AssertError(Codes.TypeMismatch, "realm kernel { entry func Main() { let bool b = true; b++; } }");
     }
 
     [Fact]
     public void PointerPostfixRequiresUnsafe()
     {
-        AssertError(Codes.UnsafeRequired,
-            "realm kernel { entry func Main() { let int* p = null; p++; } }");
-        AssertClean(
-            "realm kernel { entry func Main() { unsafe { let int x = 1; let int* p = &x; p++; } } }");
+        AssertError(Codes.UnsafeRequired, "realm kernel { entry func Main() { let int* p = null; p++; } }");
+        AssertClean("realm kernel { entry func Main() { unsafe { let int x = 1; let int* p = &x; p++; } } }");
     }
 
     [Fact]
@@ -89,8 +86,7 @@ public class SemanticDiagnosticsTests
     [Fact]
     public void LetFromVoidCall()
     {
-        AssertError(Codes.CannotInfer,
-            "void func V() { } realm kernel { entry func Main() { let x = V(); } }");
+        AssertError(Codes.CannotInfer, "void func V() { } realm kernel { entry func Main() { let x = V(); } }");
     }
 
     [Fact]
@@ -185,22 +181,19 @@ public class SemanticDiagnosticsTests
     [Fact]
     public void NonConstEnumValueAgain()
     {
-        AssertError(Codes.TypeMismatch,
-            "enum E { A = \"str\" } realm kernel { entry func Main() { } }");
+        AssertError(Codes.TypeMismatch, "enum E { A = \"str\" } realm kernel { entry func Main() { } }");
     }
 
     [Fact]
     public void DuplicateEnumMember()
     {
-        AssertError(Codes.DuplicateName,
-            "enum E { A, B, A } realm kernel { entry func Main() { } }");
+        AssertError(Codes.DuplicateName, "enum E { A, B, A } realm kernel { entry func Main() { } }");
     }
 
     [Fact]
     public void DuplicateUnionVariant()
     {
-        AssertError(Codes.DuplicateName,
-            "union U { A(int x), B, A } realm kernel { entry func Main() { } }");
+        AssertError(Codes.DuplicateName, "union U { A(int x), B, A } realm kernel { entry func Main() { } }");
     }
 
     [Fact]
@@ -308,8 +301,6 @@ public class SemanticDiagnosticsTests
         } }
         """);
         Assert.NotEmpty(files);
-        // The step belongs in the 'for' header, not as a statement at the end of the body. Matched
-        // loosely on purpose: the operator result also carries a cast pinning it to its Gata type.
         Assert.Contains(files, f => f.Content.Contains("i = ((int32_t)(i + 1)))"));
     }
 
@@ -462,15 +453,9 @@ public class SemanticDiagnosticsTests
 
     #region 'Name[x]' parsed as indexing instead of a type arg
 
-    // 'Maybe[int].Found(7)' and 'arr[i].field' are the same tokens, so the parser keeps both
-    // readings and the resolver picks one. These pin the choice, because getting it wrong is
-    // invisible on working code and only shows up on the diagnostics for broken code.
-
     [Fact]
     public void IndexedFieldNamesTheFix()
     {
-        // The trailing '.x' is what makes this ambiguous: without it the brackets can only be an
-        // index, and the type reading is never attempted.
         var (diag, _) = SingleFileCompile.Check("""
             class Pt { public int x; func _init() { } }
             class Holder {
@@ -514,12 +499,8 @@ public class SemanticDiagnosticsTests
     }
 
     [Theory]
-    [InlineData("realm kernel { entry func Main() { let int n = Nope[int].A(); } }",
-                "unknown generic type 'Nope'")]
-    [InlineData("union U { A(int v), B } realm kernel { entry func Main() { let U x = U[int].A(1); } }",
-                "'U' is not generic")]
-    // A stamped generic class is an ordinary class, so the reason the call fails is the missing
-    // method - not that the type isn't a union, which was true and beside the point.
+    [InlineData("realm kernel { entry func Main() { let int n = Nope[int].A(); } }", "unknown generic type 'Nope'")]
+    [InlineData("union U { A(int v), B } realm kernel { entry func Main() { let U x = U[int].A(1); } }", "'U' is not generic")]
     [InlineData("class Box[T] { public T v; func _init() { } } " +
                 "realm kernel { entry func Main() { let Box[int] b = new Box[int](); let int n = Box[int].Nope(); } }",
                 "'Box[int]' has no method 'Nope'")]
@@ -534,9 +515,6 @@ public class SemanticDiagnosticsTests
     #endregion
 
     #region Expected-type inference for generic union variants
-
-    // A payload-free variant says nothing about the type argument, so the instantiation comes
-    // from the enclosing binding. That expectation must not outlive the position it came from.
 
     private const string OptDecl = """
         union Opt[V] { Some(V v), None }
@@ -575,8 +553,6 @@ public class SemanticDiagnosticsTests
 
     #region Discarded retain
 
-    // Enough of the runtime for the retain role to be bound; the rule is about the call shape,
-    // so it needs nothing else from libgata.
     private const string RetainStub = """
         @intrinsic(retain)
         void* func retain(void* p) native { return p; }
@@ -610,6 +586,22 @@ public class SemanticDiagnosticsTests
             """);
     }
 
+    [Theory]
+    [InlineData("let int* kept = retain(&x);", "retain")]
+    [InlineData("release(&x);", "release")]
+    [InlineData("if (x == 1) { release(&x); }", "release")]
+    public void ManualRefcountOutsideUnsafe(string body, string named)
+    {
+        var (diag, _) = SingleFileCompile.Check(
+            $$"""
+            {{RetainStub}}
+            realm kernel { entry func Main() { let int x = 1; {{body}} } }
+            """);
+        Assert.Contains(diag.All, d => d.Severity == Severity.Error
+                                       && d.Code == Codes.UnsafeRequired
+                                       && d.Message.Contains($"'{named}'", StringComparison.Ordinal));
+    }
+
     #endregion
 
     #region One error per mistake
@@ -622,12 +614,6 @@ public class SemanticDiagnosticsTests
 
         """;
 
-    /// <summary>
-    /// A throwing call nested inside a generic call. The Result of a throwing call is a generated
-    /// type, so inferring a type argument from it stamped 'Echo_Result_int' and then reported three
-    /// further errors against names the author never wrote - including "unknown type 'Result_int'".
-    /// Only the two errors describing the actual mistake should survive.
-    /// </summary>
     [Fact]
     public void ThrowInGenericCallNoCascade()
     {

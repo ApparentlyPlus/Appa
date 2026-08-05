@@ -5,7 +5,7 @@ using Appa;
 /// <summary>
 /// Cases where the program compiled and ran but computed the wrong answer, or where C reinterpreted
 /// something Gata had already decided. Each was found by running the same emitted C at several
-/// optimisation levels and under two compilers, which is the only oracle that sees them - a suite
+/// optimisation levels and under two compilers, which is the only oracle that sees them. A suite
 /// that stops at "gcc accepted it" can't.
 /// </summary>
 public class SemanticFidelityTests
@@ -120,8 +120,7 @@ public class SemanticFidelityTests
             """, gata, cc);
 
         HostedRun.AssertClean(r);
-        Assert.Equal("4294967295\n18446744073709551615\n18446744073709551615\n" +
-                     "200 60000 0 -5 2147483647\n", r.Output);
+        Assert.Equal("4294967295\n18446744073709551615\n18446744073709551615\n" + "200 60000 0 -5 2147483647\n", r.Output);
     }
 
     #endregion
@@ -149,8 +148,7 @@ public class SemanticFidelityTests
     [InlineData("let sbyte v = -128; let sbyte w = v;")]
     [InlineData("let uint u = 4294967295; let uint w = u;")]
     [InlineData("let int64 n = -9223372036854775808; let int64 m = n;")]
-    public void BoundaryLiteralsOk(string body) =>
-        AssertClean($"realm kernel {{ entry func Main() {{ {body} }} }}");
+    public void BoundaryLiteralsOk(string body) => AssertClean($"realm kernel {{ entry func Main() {{ {body} }} }}");
 
     [Fact]
     public void MostNegativeLiteralRuns()
@@ -184,8 +182,7 @@ public class SemanticFidelityTests
     [InlineData("enum E { A = 2147483647 }")]
     [InlineData("enum E { A = -2147483648 }")]
     [InlineData("enum E { A, B, C }")]
-    public void InRangeEnumValuesOk(string decl) =>
-        AssertClean($"realm kernel {{ {decl} entry func Main() {{ }} }}");
+    public void InRangeEnumValuesOk(string decl) => AssertClean($"realm kernel {{ {decl} entry func Main() {{ }} }}");
 
     #endregion
 
@@ -214,8 +211,7 @@ public class SemanticFidelityTests
     [Theory]
     [InlineData("realm kernel { throws entry func Main() { } }")]
     [InlineData("realm kernel { entry throws func Main() { } }")]
-    public void ThrowsOnEntryRejected(string src) =>
-        AssertOne(Codes.BadEntrySignature, src);
+    public void ThrowsOnEntryRejected(string src) => AssertOne(Codes.BadEntrySignature, src);
 
     [Theory]
     [InlineData("throws entry func R() { }")]
@@ -232,13 +228,6 @@ public class SemanticFidelityTests
 
     #region An expression's declared type is the type it computes at
 
-    /// <summary>
-    /// C's integer promotions widen anything below 'int' before the operator runs, so a sub-'int'
-    /// result came back unpromoted only when it was stored straight into a narrow variable - the store
-    /// truncated and hid it. Used in place the same expression gave C's answer, so 'byte 200 + 200'
-    /// read 400 in an interpolation and 144 through a variable. Both are pinned here: the point is
-    /// that they agree.
-    /// </summary>
     [Fact]
     public void SubIntKeepsWidth()
     {
@@ -339,20 +328,16 @@ public class SemanticFidelityTests
     }
 
     [Theory]
-    // The operand converting can't represent its own range in the type it converts to.
     [InlineData(true,  "let int a = -10;  let uint b = 3;    let int r = a / b;")]
     [InlineData(true,  "let int a = -10;  let uint b = 3;    let int r = a % b;")]
     [InlineData(true,  "let int a = -10;  let uint b = 3;    let bool r = a < b;")]
     [InlineData(true,  "let int a = -10;  let uint b = 3;    let bool r = a >= b;")]
     [InlineData(true,  "let sbyte a = -1; let ushort b = 3;  let bool r = b > a;")]
     [InlineData(true,  "let int64 a = -1; let uint64 b = 3;  let int64 r = a / b;")]
-    // An unsigned operand widening into a strictly larger signed type loses nothing.
     [InlineData(false, "let int64 a = -10; let uint b = 3;   let int64 r = a / b;")]
     [InlineData(false, "let short a = -10; let byte b = 3;   let bool r = a < b;")]
-    // A non-negative constant is representable in either domain.
     [InlineData(false, "let uint hx = 7;  let bool r = hx >= 0x40862E42;")]
     [InlineData(false, "let uint hx = 7;  let uint r = hx / 4;")]
-    // The operators whose answer is the same bit pattern either way stay silent.
     [InlineData(false, "let int a = -10;  let uint b = 3;    let int r = a + b;")]
     [InlineData(false, "let int a = -10;  let uint b = 3;    let int r = a * b;")]
     [InlineData(false, "let int a = -10;  let uint b = 3;    let bool r = a == b;")]
@@ -392,20 +377,13 @@ public class SemanticFidelityTests
         if (warned) Assert.Contains(hits[0].Hints, h => h.Contains("as String"));
     }
 
-    /// <summary>
-    /// A function isn't a generic type, so 'Sort[int](xs)' isn't a call with type arguments - the
-    /// brackets read as an index, which then failed on the type keyword with "expected an expression,
-    /// found 'int'". The rule the reader needed was never stated. Only a type keyword triggers it: a
-    /// bare identifier has to keep reading as an index, since 'handlers[i](arg)' is a real call.
-    /// </summary>
     [Theory]
     [InlineData("Algorithms.Sort[int](xs);")]
     [InlineData("let int m = Max[int](1, 2);")]
     [InlineData("Take[int64, bool](xs);")]
     public void ExplicitTypeArgsNamed(string body)
     {
-        var d = AssertOne(Codes.ExplicitTypeArgs,
-            $"realm kernel {{ entry func Main() {{ {body} }} }}");
+        var d = AssertOne(Codes.ExplicitTypeArgs, $"realm kernel {{ entry func Main() {{ {body} }} }}");
         Assert.Contains("inferred", string.Join(" ", d.Hints));
     }
 
@@ -436,18 +414,11 @@ public class SemanticFidelityTests
     [InlineData("let int x; let int i = 0; while (i < x) { i = i + 1; }")]
     [InlineData("let byte b; let byte c = b;")]
     [InlineData("let double d; let double e = d * 2.0;")]
-    // The store happens, but after the read.
     [InlineData("let int x; let int y; y = x; x = 1;")]
     public void UnassignedLocalRejected(string body) =>
         AssertOne(Codes.UseBeforeAssignment,
             DefiniteAssignmentPrelude + $"realm kernel {{ entry func Main() {{ {body} }} }}");
 
-    /// <summary>
-    /// The half that matters more. The analysis is deliberately one-sided - a branch counts as
-    /// assigning if any arm does, a loop counts before its body is walked, an address taken counts -
-    /// so it reports only reads no store on any path could have preceded. Everything here has to
-    /// stay silent, including the conditional cases a stricter analysis would reject.
-    /// </summary>
     [Theory]
     [InlineData("let int a; a = 1; let int u = Use(a);")]
     [InlineData("let int b; if (Use(1) > 0) { b = 2; } let int u = Use(b);")]
@@ -460,9 +431,7 @@ public class SemanticFidelityTests
     [InlineData("let int k; { k = 8; } let int u = Use(k);")]
     [InlineData("let int m; for (let int j = 0; j < 2; j = j + 1) { m = j; } let int u = Use(m);")]
     [InlineData("let int n; defer { let int u = Use(n); } n = 3;")]
-    // A managed local is emitted as NULL, so nothing about reading one is undefined.
     [InlineData("let String s; let bool u = s == null;")]
-    // Raw C can store into anything by name.
     [InlineData("let int p; native { } let int u = Use(p);")]
     public void ConservativeCasesSilent(string body) =>
         AssertClean(DefiniteAssignmentPrelude + $"realm kernel {{ entry func Main() {{ {body} }} }}");
@@ -471,13 +440,6 @@ public class SemanticFidelityTests
 
     #region Control flow the analyses could not see
 
-    /// <summary>
-    /// A catch handler can sit at the root of an assignment since assignment-position 'catch' landed,
-    /// but the loop analysis only looked for one on a declaration or an expression statement. A 'break'
-    /// there was invisible: code after the loop was reported unreachable although it ran, and a
-    /// function missing a return on that path was accepted. Neither is caught downstream - the GatOS
-    /// build passes no warning flags, so the missing return is silent on the real target.
-    /// </summary>
     [Fact]
     public void HandlerBreakExitsLoop()
     {
@@ -499,8 +461,6 @@ public class SemanticFidelityTests
             realm userspace { entry func Main() { Console.PrintLine($"{Count()}"); } }
             """;
 
-        // Checked without the standard library, which Check doesn't load, so the analysis under test
-        // is reached without Console turning into unresolved-name noise.
         var (diag, _) = SingleFileCompile.Check("""
             throws int func R(int n) { if (n < 0) { throw; } return n; }
             int func Count() {

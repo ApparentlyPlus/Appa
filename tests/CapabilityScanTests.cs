@@ -3,7 +3,7 @@ namespace Appa.Tests;
 using Appa;
 
 /// <summary>
-/// What the GatOS image is built to carry. A capability the scan misses isn't a build error - the
+/// What the GatOS image is built to carry. A capability the scan misses isn't a build error. The
 /// subsystem is simply left out, and the call that needed it answers whatever the stub answers. That
 /// makes an under-declaration a silent wrong result on the real target and nowhere else, which is
 /// the hardest kind to notice and why we assert this right here before booting QEMU.
@@ -39,7 +39,7 @@ public class CapabilityScanTests
 
     /// <summary>
     /// The defect. A destructor runs wherever an owner leaves scope, and the emitter synthesises that
-    /// call - so no IR expression names it and the walk from the entry points never arrived. The same
+    /// call, so no IR expression names it and the walk from the entry points never arrived. The same
     /// clock read moved into a '_deinit' left GATA_CAP_TIME out of the image, and the call then
     /// answered 0 instead of the uptime, booting cleanly the whole time.
     /// </summary>
@@ -82,4 +82,57 @@ public class CapabilityScanTests
         // Constructing one still needs the heap.
         Assert.True(caps.Mem);
     }
+
+    #region Reference-counting mode
+
+    /// <summary>
+    /// Emits the source and returns shared.h.
+    /// </summary>
+    private static string SharedHeaderFor(string src)
+    {
+        var files = SingleFileCompile.Emit(Floor + src);
+        Assert.NotEmpty(files);
+        return files.Single(f => f.Name == "shared.h").Content;
+    }
+
+    [Fact]
+    public void AtomicOnlyWithProcess()
+    {
+        Assert.Contains("#define GATA_RC_ATOMIC 0",
+            SharedHeaderFor("class C { public int v; func _init() { self.v = 1; } } " +
+                            "realm kernel { entry func Main() { let C c = new C(); } }"));
+
+        Assert.Contains("#define GATA_RC_ATOMIC 1",
+            SharedHeaderFor("class C { public int v; func _init() { self.v = 1; } } " +
+                            "realm kernel { " +
+                            "  background process P { thread T { entry func Run() { let C c = new C(); } } } " +
+                            "  entry func Main() { let C c = new C(); } }"));
+    }
+
+    [Fact]
+    public void CliForcesAtomic()
+    {
+        string header = SharedHeaderFor(
+            "class C { public int v; func _init() { self.v = 1; } } " +
+            "realm kernel { entry func Main() { let C c = new C(); } }");
+
+        int guard = header.IndexOf("#ifndef GATA_RC_ATOMIC", StringComparison.Ordinal);
+        int define = header.IndexOf("#define GATA_RC_ATOMIC", StringComparison.Ordinal);
+        Assert.True(guard >= 0 && define > guard,
+            $"the definition must sit inside '#ifndef', or -D cannot win:\n{header[..Math.Min(600, header.Length)]}");
+    }
+
+    [Fact]
+    public void ThreadsPassAtomicDefine()
+    {
+        var withThreads = Scan(
+            "realm kernel { background process P { thread T { entry func Run() { } } } entry func Main() { } }");
+        var manifest = new Manifest(".", "t", Target.GatOS, Mode.Debug, Output.Serial, Keyboard.Default, CapabilityDiscovery.On);
+
+        var defines = Toolchain.CapabilityDefines(withThreads, manifest);
+        Assert.Contains("-DGATA_CAP_THREADS", defines);
+        Assert.Contains("-DGATA_RC_ATOMIC=1", defines);
+    }
+
+    #endregion
 }

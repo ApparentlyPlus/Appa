@@ -3,7 +3,7 @@ namespace Appa.Tests;
 /// <summary>
 /// Execution tests for union equality: same variant, and its fields equal by whatever '==' already
 /// means for each. These run the program because every interesting way it can be wrong still
-/// produces valid C returning a bool - only running it tells them apart.
+/// produces valid C returning a bool, only running it tells them apart.
 /// </summary>
 public class UnionEqualityTests
 {
@@ -103,7 +103,7 @@ public class UnionEqualityTests
                     let bool byValue = U.V(new Valued(5)) == U.V(new Valued(5));
                     let bool byValueDiff = U.V(new Valued(5)) == U.V(new Valued(6));
 
-                    // Plain declares none, so its references compare by address - exactly as a
+                    // Plain declares none, so its references compare by address, exactly as a
                     // bare '==' on two Plain references would.
                     let Plain shared = new Plain(5);
                     let bool sameObject = U.P(shared) == U.P(shared);
@@ -228,15 +228,13 @@ public class UnionEqualityTests
     [Fact]
     public void EqualityBodyStaysInRealm()
     {
-        // Emitted sections instead of composed files: which translation units a build produces
-        // depends on the environment's preamble blocks, and this has nothing to do with those.
         var (diag, module) = SingleFileCompile.Check("""
             realm kernel { entry func Main() { } }
 
             realm userspace {
                 // Both the payload class and the union naming it live in the realm. A realm-scoped
                 // declaration isn't visible from an enclosing scope, so a top-level union could
-                // not name Key at all - which is the encapsulation working, not a limitation.
+                // not name Key at all, which is the encapsulation working, not a limitation.
                 class Key {
                     public int id;
                     func _init() { self.id = 0; }
@@ -258,18 +256,12 @@ public class UnionEqualityTests
 
         Assert.False(diag.HasErrors, string.Join("; ", diag.All.Select(d => d.Message)));
         var o = new Emitter(module!, diag).Build();
-
-        // Derived instead of spelled out: a realm-scoped type's C name carries a scope token, and
-        // hardcoding the hash here would make this test a puzzle instead of a check.
         string ty = Mangler.Union("Tagged@userspace");
         string eq = Mangler.UnionEq("Tagged@userspace");
         string body = $"{eq}({ty} _a, {ty} _b) {{";
 
         Assert.Contains(body, o.UserFuncs);
         Assert.DoesNotContain(body, o.KernelFuncs);
-
-        // The prototype stays shared: declaring a function no unit defines is legal C, and
-        // dropping it per-realm would mean threading realm knowledge into the header too.
         Assert.Contains(eq, o.SharedHeader);
     }
 
