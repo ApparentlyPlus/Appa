@@ -9,8 +9,7 @@ using System.Collections.Frozen;
 // one line that can't drift across passes.
 internal static class PrimTypes
 {
-    internal readonly record struct PrimInfo(string CType, bool IsInt, bool IsFloatTy, int Rank,
-                                            bool IsUnsigned = false);
+    internal readonly record struct PrimInfo(string CType, bool IsInt, bool IsFloatTy, int Rank, bool IsUnsigned = false);
 
     private static readonly FrozenDictionary<string, PrimInfo> Table = FrozenDictionary.ToFrozenDictionary(
         new Dictionary<string, PrimInfo>
@@ -35,44 +34,27 @@ internal static class PrimTypes
     private static readonly FrozenDictionary<string, PrimInfo>.AlternateLookup<ReadOnlySpan<char>> TableLookup =
         Table.GetAlternateLookup<ReadOnlySpan<char>>();
 
-    public static bool IsPrim(string s)
-    {
-        return Table.ContainsKey(s);
-    }
+    public static bool IsPrim(string s) => Table.ContainsKey(s);
 
-    public static bool IsPrim(ReadOnlySpan<char> s)
-    {
-        return TableLookup.ContainsKey(s);
-    }
+    public static bool IsPrim(ReadOnlySpan<char> s) => TableLookup.ContainsKey(s);
 
-    public static string ToC(string s)
-    {
-        return Table.TryGetValue(s, out var i) ? i.CType : s;
-    }
+    public static string ToC(string s) => Table.TryGetValue(s, out var i) ? i.CType : s;
 
-    public static bool IsIntCanon(string canon)
-    {
-        return Table.TryGetValue(canon, out var i) && i.IsInt;
-    }
+    public static bool IsIntCanon(string canon) => Table.TryGetValue(canon, out var i) && i.IsInt;
 
-    public static bool IsFloat(string canon)
-    {
-        return Table.TryGetValue(canon, out var i) && i.IsFloatTy;
-    }
+    public static bool IsFloat(string canon) => Table.TryGetValue(canon, out var i) && i.IsFloatTy;
 
-    public static int Rank(string name)
-    {
-        return Table.TryGetValue(name, out var i) ? i.Rank : 4;
-    }
+    /// <summary>
+    /// The numeric promotion rank used to pick the wider operand type. Unknown names take int's rank,
+    /// mirroring the resolver's historical default.
+    /// </summary>
+    public static int Rank(string name) => Table.TryGetValue(name, out var i) ? i.Rank : 4;
 
     /// <summary>
     /// True when canonical token is an unsigned integer spelling. These need their own formatting
     /// path: handing one to a signed printer reinterprets the high bit.
     /// </summary>
-    public static bool IsUnsignedCanon(string canon)
-    {
-        return Table.TryGetValue(canon, out var i) && i.IsUnsigned;
-    }
+    public static bool IsUnsignedCanon(string canon) => Table.TryGetValue(canon, out var i) && i.IsUnsigned;
 
     public static int IntBits(string canon)
     {
@@ -87,7 +69,7 @@ internal static class PrimTypes
         };
     }
 
-    // Every accepted spelling - the front-end's set of primitive type names.
+    // Every accepted spelling: the front-end's set of primitive type names.
     public static readonly FrozenSet<string> Spellings = FrozenSet.ToFrozenSet(Table.Keys);
 }
 
@@ -96,7 +78,9 @@ internal static class PrimTypes
 /// </summary>
 internal abstract record IrType
 {
-    public abstract string ToCType();
+    public string ToCType() => Mangler.CType(this);
+
+    protected internal abstract string ComposeCType();
 
     public abstract string MangledName { get; }
 
@@ -109,25 +93,49 @@ internal abstract record IrType
     public virtual bool IsError   => false;
 
     // Singletons for primitives (CName is the canonical token, see PrimTypes)
-    public static readonly IrVoidType Void   = new();
-    public static readonly IrErrorType Error = new();
-    public static readonly IrPrimType Bool   = new("bool");
-    public static readonly IrPrimType Int    = new("int");
-    public static readonly IrPrimType Char   = new("char");
-    public static readonly IrPrimType Short  = new("short");
-    public static readonly IrPrimType Long   = new("int64");
-    public static readonly IrPrimType Float  = new("float");
-    public static readonly IrPrimType Double = new("double");
-    public static readonly IrPrimType SizeT  = new("usize");
-    public static readonly IrClassRef String = new(BuiltinTypes.String);
+    public static readonly IrVoidType Void   = IrTypes.Intern(new IrVoidType());
+    public static readonly IrErrorType Error = IrTypes.Intern(new IrErrorType());
+    public static readonly IrPrimType Bool   = IrTypes.Prim("bool");
+    public static readonly IrPrimType Int    = IrTypes.Prim("int");
+    public static readonly IrPrimType Char   = IrTypes.Prim("char");
+    public static readonly IrPrimType Short  = IrTypes.Prim("short");
+    public static readonly IrPrimType Long   = IrTypes.Prim("int64");
+    public static readonly IrPrimType Float  = IrTypes.Prim("float");
+    public static readonly IrPrimType Double = IrTypes.Prim("double");
+    public static readonly IrPrimType SizeT  = IrTypes.Prim("usize");
+    public static readonly IrClassRef String = IrTypes.ClassRef(BuiltinTypes.String);
+}
+
+/// <summary>
+/// The hash-consing table for IR types. A type is a value, so one instance per distinct shape is
+/// enough for the whole process, and reference equality then answers type equality outright.
+/// </summary>
+internal static class IrTypes
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<IrType, IrType> Table = new();
+
+    public static T Intern<T>(T t) where T : IrType => (T)Table.GetOrAdd(t, t);
+
+    public static IrPrimType Prim(string canon) => Intern(new IrPrimType(canon));
+
+    public static IrClassRef ClassRef(string className) => Intern(new IrClassRef(className));
+
+    public static IrEnumType Enum(string name) => Intern(new IrEnumType(name));
+
+    public static IrUnionType Union(string name) => Intern(new IrUnionType(name));
+
+    public static IrPtrType Ptr(IrType inner) => Intern(new IrPtrType(inner));
+
+    public static IrArrayType Array(IrType elem, int size) => Intern(new IrArrayType(elem, size));
+
+    public static IrResultType Result(IrType inner) => Intern(new IrResultType(inner));
+
+    public static IrFuncPtrType FuncPtr(IrType ret, List<IrType> ps) => Intern(new IrFuncPtrType(ret, ps));
 }
 
 internal record IrVoidType : IrType
 {
-    public override string ToCType()
-    {
-        return "void";
-    }
+    protected internal override string ComposeCType() => "void";
 
     public override string MangledName => "void";
     public override bool IsVoid => true;
@@ -140,7 +148,7 @@ internal record IrVoidType : IrType
 /// </summary>
 internal record IrErrorType : IrType
 {
-    public override string ToCType() => "gata_ERROR_TYPE";
+    protected internal override string ComposeCType() => "gata_ERROR_TYPE";
     public override string MangledName => "error";
     public override bool IsError => true;
 }
@@ -153,10 +161,7 @@ internal record IrPrimType(string CName) : IrType
     private readonly bool _isChar = CName == "char";
     private readonly bool _isUnsig = PrimTypes.IsUnsignedCanon(CName);
 
-    public override string ToCType()
-    {
-        return _cType;
-    }
+    protected internal override string ComposeCType() => _cType;
 
     public override string MangledName => CName;
     public override bool IsNumeric => _isNum;
@@ -167,14 +172,8 @@ internal record IrPrimType(string CName) : IrType
 
 internal record IrClassRef(string ClassName) : IrType
 {
-    // No SymbolTable is threaded through IrType's static singletons, so this
-    // still names BuiltinTypes.String directly instead of resolving a binding. The
-    // constant itself is shared with everywhere else that references the same slot.
     private readonly bool _isString = ClassName == BuiltinTypes.String || ClassName == $"gata_{BuiltinTypes.String}";
-    public override string ToCType()
-    {
-        return $"{Mangler.Class(ClassName)}*";
-    }
+    protected internal override string ComposeCType() => $"{Mangler.Class(ClassName)}*";
 
     public override string MangledName => ClassName;
     public override bool IsString => _isString;
@@ -190,43 +189,27 @@ internal record IrClassRef(string ClassName) : IrType
 /// </summary>
 internal record IrEnumType(string Name) : IrType
 {
-    // An instance may be
-    // constructed before Densifier.SetDense runs, at which point Mangler.Enum
-    // would freeze the pre-dense name into a cached field.
-    public override string ToCType()
-    {
-        return Mangler.Enum(Name);
-    }
+    protected internal override string ComposeCType() => Mangler.Enum(Name);
 
     public override string MangledName => Name;
 }
 
 internal record IrPtrType(IrType Inner) : IrType
 {
-    // Computed on every call - see IrEnumType.ToCType for why this can't be cached.
-    public override string ToCType()
-    {
-        return $"{Inner.ToCType()}*";
-    }
+    protected internal override string ComposeCType() => $"{Inner.ToCType()}*";
 
     public override string MangledName { get; } = Inner.MangledName + "_p";
 }
 
 /// <summary>
-/// A fixed-size array type [N]T - a value aggregate, not a heap reference. Monomorphized per
+/// A fixed-size array type [N]T, a value aggregate, not a heap reference. Monomorphized per
 /// (element, size) pair into a named C struct. Copies, returns, and iterates by value with the
 /// length carried in the type.
 /// </summary>
 internal record IrArrayType(IrType Elem, int Size) : IrType
 {
-    // Computed on every call - see IrEnumType.ToCType for why this can't be cached.
-    public override string ToCType()
-    {
-        return Mangler.Class(MangledName);
-    }
+    protected internal override string ComposeCType() => Mangler.Class(MangledName);
 
-    // Recursive over the element type and used as a dictionary key by the resolver and Dce, so it
-    // is composed once at construction instead of per lookup.
     public override string MangledName { get; } = $"Arr_{Elem.MangledName}_{Size}";
 }
 
@@ -239,17 +222,14 @@ internal record IrResultType(IrType Inner) : IrType
     /// </summary>
     public string ResultName { get; } = $"Result_{(Inner is IrVoidType ? "int" : Inner.MangledName)}";
 
-    public override string ToCType()
-    {
-        return ResultName;
-    }
+    protected internal override string ComposeCType() => ResultName;
 
     public override string MangledName { get; } = "Result_" + Inner.MangledName;
 }
 
 /// <summary>
-/// A function-pointer type func(T1, T2) -> R. ToCType returns a stable typedef name, not an inline
-/// C declarator, because inline declarators can't be used with the type-then-name emission
+/// A function-pointer type func(T1, T2) -> R. ToCType returns a stable typedef name, not an
+/// inline C declarator, because inline declarators can't be used with the type-then-name emission
 /// pattern. The typedef is emitted once per distinct signature from IrModule.FuncPtrTypes.
 /// </summary>
 internal record IrFuncPtrType(IrType Ret, List<IrType> Params) : IrType
@@ -263,10 +243,7 @@ internal record IrFuncPtrType(IrType Ret, List<IrType> Params) : IrType
         }
     )}";
 
-    public override string ToCType()
-    {
-        return Mangler.Class(MangledName);
-    }
+    protected internal override string ComposeCType() => Mangler.Class(MangledName);
 
     /// <summary>
     /// Structural equality over the parameter list. The generated one compares Params by reference,
@@ -296,11 +273,7 @@ internal record IrFuncPtrType(IrType Ret, List<IrType> Params) : IrType
 /// </summary>
 internal record IrUnionType(string Name) : IrType
 {
-    // Computed on every call - see IrEnumType.ToCType for why this can't be cached.
-    public override string ToCType()
-    {
-        return Mangler.Union(Name);
-    }
+    protected internal override string ComposeCType() => Mangler.Union(Name);
 
     public override string MangledName => Name;
 }
@@ -323,26 +296,26 @@ internal record IrLitString(string Raw) : IrExpr(IrType.String);
 
 internal record IrLitNull(IrType T) : IrExpr(T);
 
-internal record IrEnumConst(string EnumName, string Member) : IrExpr(new IrEnumType(EnumName));
+internal record IrEnumConst(string EnumName, string Member) : IrExpr(IrTypes.Enum(EnumName));
 
 internal record IrVar(string Name, IrType T, bool IsRef = false) : IrExpr(T);
 
 internal record IrGlobal(string CName, IrType T) : IrExpr(T);
 
-internal record IrSelfExpr(string ClassName) : IrExpr(new IrClassRef(ClassName));
+internal record IrSelfExpr(string ClassName) : IrExpr(IrTypes.ClassRef(ClassName));
 
 internal record IrFieldLoad(IrExpr Obj, string Field, IrType FieldType) : IrExpr(FieldType);
 
 internal record IrIndex(IrExpr Obj, IrExpr Idx, IrType ElemType) : IrExpr(ElemType);
 
-// Calls - CName is the fully-qualified C function name
+// Calls: CName is the fully-qualified C function name
 internal record IrStaticCall(string CName, IrType RetType, List<IrExpr> Args) : IrExpr(RetType);
 
 internal record IrInstanceCall(IrExpr Recv, string CName, IrType RetType, List<IrExpr> Args) : IrExpr(RetType);
 
-internal record IrThrowsCall(string CName, IrType InnerType, List<IrExpr> Args) : IrExpr(new IrResultType(InnerType));
+internal record IrThrowsCall(string CName, IrType InnerType, List<IrExpr> Args) : IrExpr(IrTypes.Result(InnerType));
 
-internal record IrThrowsInstanceCall(IrExpr Recv, string CName, IrType InnerType, List<IrExpr> Args) : IrExpr(new IrResultType(InnerType));
+internal record IrThrowsInstanceCall(IrExpr Recv, string CName, IrType InnerType, List<IrExpr> Args) : IrExpr(IrTypes.Result(InnerType));
 
 /// <summary>
 /// A throwing call carrying its own inline failure handler (`f() catch { ... }`). Its type is the
@@ -378,16 +351,16 @@ internal record IrPostfix(PostfixOp Op, IrExpr Operand) : IrExpr(Operand.Type);
 internal record IrCast(IrType To, IrExpr Value) : IrExpr(To);
 
 // Allocation
-internal record IrNew(string ClassName, List<IrExpr> Args) : IrExpr(new IrClassRef(ClassName));
+internal record IrNew(string ClassName, List<IrExpr> Args) : IrExpr(IrTypes.ClassRef(ClassName));
 
 internal record IrNewInit(string ClassName, List<IrExpr> Args, string AddCName, List<IrExpr> Inits)
-    : IrExpr(new IrClassRef(ClassName));
+    : IrExpr(IrTypes.ClassRef(ClassName));
 
 internal record IrArrayLit(IrArrayType ArrType, List<IrExpr> Elems) : IrExpr(ArrType);
 
 internal record IrInterp(List<IrExpr> Parts) : IrExpr(IrType.String);
 
-internal record IrAddrOf(IrExpr Target) : IrExpr(new IrPtrType(Target.Type));
+internal record IrAddrOf(IrExpr Target) : IrExpr(IrTypes.Ptr(Target.Type));
 
 internal record IrDeref(IrExpr Ptr, IrType T) : IrExpr(T);
 
@@ -415,7 +388,7 @@ internal record IrNativeStmt(string C) : IrStmt;
 /// <summary>
 /// `assign v;` inside a catch handler: stores the replacement value into the declaration the
 /// handler is attached to. The ARC pass rewrites it into a plain store, since only that pass knows
-/// the target's name - the handler is lowered as part of the declaration it belongs to.
+/// the target's name. The handler is lowered as part of the declaration it belongs to.
 /// </summary>
 internal record IrAssignValue(IrExpr Value) : IrStmt;
 
@@ -426,7 +399,7 @@ internal record IrAssignValue(IrExpr Value) : IrStmt;
 internal record IrGoto(string Label) : IrStmt;
 
 /// <summary>
-/// A label an IrGoto can target. Emitted as `name:;` - the trailing empty statement keeps a label
+/// A label an IrGoto can target. Emitted as `name:;`. The trailing empty statement keeps a label
 /// legal immediately before a closing brace, which C forbids otherwise.
 /// </summary>
 internal record IrLabel(string Name) : IrStmt;
@@ -455,14 +428,14 @@ internal record IrForIn(string Var, IrType ElemType, string LenCName, string Get
 internal record IrTryCatch(IrBlock Try, IrBlock Catch, int Seq) : IrStmt;
 
 /// <summary>
-/// A switch statement. Lowered to an if/else-if chain by Desugar; never reaches the backend.
+/// A switch statement. Lowered to an if/else-if chain by Desugar. Never reaches the backend.
 /// </summary>
 internal record IrSwitch(IrExpr Scrutinee, List<IrSwitchCase> Cases, IrBlock? Default) : IrStmt;
 
 internal record IrSwitchCase(List<IrExpr> Labels, IrBlock Body);
 
 /// <summary>
-/// A match statement over a union type. Lowered to an if/else-if chain by Desugar; never reaches
+/// A match statement over a union type. Lowered to an if/else-if chain by Desugar. Never reaches
 /// the backend.
 /// </summary>
 internal record IrMatch(IrExpr Scrutinee, IrUnionType UnionT, List<IrMatchCase> Cases, IrBlock? Default) : IrStmt;
@@ -474,12 +447,12 @@ internal record IrMatchCase(int VariantIndex, List<IrMatchBind> Binds, IrBlock B
 internal record IrUnsafeBlock(IrBlock Body) : IrStmt;
 
 /// <summary>
-/// A defer statement. Lowered by the Ownership pass; never reaches the backend.
+/// A defer statement. Lowered by the Ownership pass. Never reaches the backend.
 /// </summary>
 internal record IrDefer(IrStmt Action) : IrStmt;
 
 /// <summary>
-/// A throw statement. Lowered by the Ownership pass; never reaches the backend.
+/// A throw statement. Lowered by the Ownership pass. Never reaches the backend.
 /// </summary>
 internal record IrThrow() : IrStmt;
 
@@ -523,8 +496,8 @@ internal record IrField(string Name, IrType Type, IrExpr? Init);
 internal record RawFieldBlock(string C);
 
 /// <summary>
-/// An operator overload on a class; Body is null for native ones, which carry C text. IsStatic is
-/// true only for one-parameter 'as', a factory converting its parameter to self - every other
+/// An operator overload on a class. Body is null for native ones, which carry C text. IsStatic is
+/// true only for one-parameter 'as', a factory converting its parameter to self. Every other
 /// operator, zero-parameter 'as' included, is an instance operator.
 /// </summary>
 internal record IrOperator(
@@ -556,7 +529,7 @@ internal record IrClass(
     bool HasInit,
     Dictionary<string, IrExpr> FieldInits,
     bool IsModule = false,
-    // @keep - exempt from Dce reachability sweep and Densifier dense renaming.
+    // @keep: exempt from Dce reachability sweep and Densifier dense renaming.
     bool Keep = false
 );
 
@@ -579,7 +552,7 @@ internal record IrProcessVar(string Name, string CName, IrType Type);
 
 /// <summary>
 /// A single thread within a process, with a fully-qualified name and optional entry function.
-/// Deployment mode lives on the owning process; threads have none of their own.
+/// Deployment mode lives on the owning process. Threads have none of their own.
 /// </summary>
 internal record IrThread(string Name, string FullName, IrFunction? EntryFunc);
 
@@ -591,15 +564,9 @@ internal record IrThread(string Name, string FullName, IrFunction? EntryFunc);
 // alongside structs. Preamble -> before #include "shared.h". Boot -> after all functions.
 internal enum NativeSection { Types, Preamble, Boot }
 
-internal record IrNativeBlock(string C, Visibility Vis,
-                     NativeSection Section = NativeSection.Types);
+internal record IrNativeBlock(string C, Visibility Vis, NativeSection Section = NativeSection.Types);
 
-internal record IrNativeType(
-    string Name,
-    string CName,
-    string C,
-    Visibility Vis
-);
+internal record IrNativeType(string Name, string CName, string C, Visibility Vis);
 
 internal record IrEnum(string Name, string CName, List<(string Name, string? CValue)> Members);
 

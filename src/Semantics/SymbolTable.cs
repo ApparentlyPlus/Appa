@@ -1,12 +1,11 @@
 using System.Collections.Frozen;
-using System.Runtime.InteropServices;
 
 namespace Appa;
 
 internal enum SymKind { Class, Field, Method, FreeFunc, Operator }
 
 // The closed vocabulary of compiler runtime roles. A libgata symbol annotated
-// @intrinsic(<role>) fills the role; the compiler emits the bound C name. This
+// @intrinsic(<role>) fills the role. The compiler emits the bound C name. This
 // enum IS the compiler-runtime contract surface.
 internal static class Roles
 {
@@ -41,7 +40,7 @@ internal static class Roles
 
     // The floor's canonical C names. Unlike the ARC roles an unbound env role isn't an error -
     // it is an optional rename over a known default, since libgata binds these from files a
-    // program need not import. Listed once here; inlining them had already let env_time's drift.
+    // program need not import. I grouped them once here - inlining them earlier actually caused env_time to drift.
     private static readonly Dictionary<string, string> FloorDefaults = new()
     {
         [EnvDebug]       = "_env_dbg",
@@ -54,10 +53,7 @@ internal static class Roles
         [EnvTime]        = "_env_time_ns",
     };
 
-    public static string FloorDefault(string role)
-    {
-        return FloorDefaults[role];
-    }
+    public static string FloorDefault(string role) => FloorDefaults[role];
 }
 
 // The lifecycle methods the compiler itself invokes from generated code: the allocator
@@ -70,7 +66,7 @@ internal static class Lifecycle
 }
 
 // The closed vocabulary of compiler builtin types. A libgata class or native type
-// declaration annotated @builtin(<name>) fills the slot; the compiler resolves the
+// declaration annotated @builtin(<name>) fills the slot. The compiler resolves the
 // name from this table instead of comparing type names against a literal string.
 internal static class BuiltinTypes
 {
@@ -113,7 +109,7 @@ internal sealed record Symbol(string Name, SymKind Kind, TypeSpec? Type, string?
 
 /// <summary>
 /// Declaration registry for classes, fields, methods, free functions, operators, enums, and
-/// unions. Populated by SymbolCollector during pass 1; read by the type resolver during pass 2.
+/// unions. Populated by SymbolCollector during pass 1. Read by the type resolver during pass 2.
 /// </summary>
 internal sealed class SymbolTable
 {
@@ -149,28 +145,20 @@ internal sealed class SymbolTable
         return name switch
         {
             BuiltinTypes.String => IrType.String,
-            // StringBuilder is an ordinary managed class - the binding only exists so the
-            // interpolation lowering (Desugar) can find it without hardcoding the name.
-            BuiltinTypes.StringBuilder => new IrClassRef(Builtins[name]),
-            BuiltinTypes.Process or BuiltinTypes.Thread => new IrPtrType(IrType.Void),
+            BuiltinTypes.StringBuilder => IrTypes.ClassRef(Builtins[name]),
+            BuiltinTypes.Process or BuiltinTypes.Thread => IrTypes.Ptr(IrType.Void),
             _ => null
         };
     }
 
-    public string? IntrinsicOrNull(string role)
-    {
-        return Intrinsics.TryGetValue(role, out var n) ? n : null;
-    }
+    public string? IntrinsicOrNull(string role) => Intrinsics.TryGetValue(role, out var n) ? n : null;
 
     /// <summary>
     /// Resolves an environment floor role to a C name: whatever libgata bound to it, or the role's
     /// canonical floor name when nothing did. See Roles.FloorDefaults for why an unbound env role is
     /// valid here and won't trigger MissingIntrinsic.
     /// </summary>
-    public string FloorName(string role)
-    {
-        return IntrinsicOrNull(role) ?? Roles.FloorDefault(role);
-    }
+    public string FloorName(string role) => IntrinsicOrNull(role) ?? Roles.FloorDefault(role);
 
     #region Registration
 
@@ -196,7 +184,7 @@ internal sealed class SymbolTable
 
     /// <summary>
     /// Registers an operator overload. Every operator but 'as' has one declaration per (class, symbol)
-    /// in a well-formed program, the caller rejecting duplicates; 'as' can have several. CNames are
+    /// in a well-formed program, the caller rejecting duplicates. 'as' can have several. CNames are
     /// assigned in AssignCNames, once the whole bucket is known.
     /// </summary>
     public void RegisterOperator(string cls, string op, TypeSpec returnType, List<Param> @params)
@@ -206,9 +194,9 @@ internal sealed class SymbolTable
     }
 
     /// <summary>
-    /// Records that a throws function returns the given type, ensuring a Result typedef is emitted.
-    /// The typedef's inner-name derivation is shared with IrResultType.ResultName (void folds to int)
-    /// so a declaration and its call sites can never disagree.
+    /// Records that a throws function returns the given type, so a Result typedef is emitted. The
+    /// typedef's inner-name derivation is shared with IrResultType.ResultName (void folds to int) so a
+    /// declaration and its call sites can never disagree.
     /// </summary>
     public void RegisterThrows(TypeSpec? returnType)
     {
@@ -230,14 +218,17 @@ internal sealed class SymbolTable
 
     private static List<Symbol> Bucket<K>(Dictionary<K, List<Symbol>> d, K key) where K : notnull
     {
-        ref var l = ref CollectionsMarshal.GetValueRefOrAddDefault(d, key, out bool exists);
-        if (!exists) l = [];
-        return l!;
+        if (!d.TryGetValue(key, out var list))
+        {
+            list = [];
+            d[key] = list;
+        }
+        return list;
     }
 
     /// <summary>
     /// Assigns C names to all methods and free functions once all declarations are collected.
-    /// Intrinsic bindings made during collection used a tentative (overload-unaware) name; they are
+    /// Intrinsic bindings made during collection used a tentative (overload-unaware) name. They are
     /// rebound here to the final CName so an overloaded intrinsic resolves correctly.
     /// </summary>
     public void AssignCNames()
@@ -245,20 +236,17 @@ internal sealed class SymbolTable
         foreach (var (key, list) in _methods)
         {
             bool ov = list.Count > 1;
-            var span = CollectionsMarshal.AsSpan(list);
-            for (int i = 0; i < span.Length; i++)
+            foreach (var s in list)
             {
-                span[i].CName = Mangler.Method(key.Owner, key.Name, span[i].Sig!.Params, ov);
-                RebindIntrinsics(span[i]);
+                s.CName = Mangler.Method(key.Owner, key.Name, s.Sig!.Params, ov);
+                RebindIntrinsics(s);
             }
         }
         foreach (var (name, list) in _funcs)
         {
             bool ov = FuncOverloads(name).Count > 1;
-            var span = CollectionsMarshal.AsSpan(list);
-            for (int i = 0; i < span.Length; i++)
+            foreach (var s in list)
             {
-                var s = span[i];
                 s.CName = Mangler.FreeFunc(name, s.Sig!.Params, ov, s.Sig.IsEntry, s.Sig.IsExtern);
                 RebindIntrinsics(s);
             }
@@ -267,20 +255,14 @@ internal sealed class SymbolTable
         {
             bool ov = list.Count > 1;
             string token = Mangler.FileToken(file);
-            var span = CollectionsMarshal.AsSpan(list);
-            for (int i = 0; i < span.Length; i++)
-            {
-                span[i].CName = Mangler.PrivateFreeFunc(token, name, span[i].Sig!.Params, ov);
-            }
+            foreach (var s in list)
+                s.CName = Mangler.PrivateFreeFunc(token, name, s.Sig!.Params, ov);
         }
         foreach (var (key, list) in _operators)
         {
             bool ov = list.Count > 1;
-            var span = CollectionsMarshal.AsSpan(list);
-            for (int i = 0; i < span.Length; i++)
-            {
-                span[i].CName = Mangler.Operator(key.Owner, key.Name, span[i].Sig!.Params, ov);
-            }
+            foreach (var s in list)
+                s.CName = Mangler.Operator(key.Owner, key.Name, s.Sig!.Params, ov);
         }
     }
 
@@ -307,20 +289,9 @@ internal sealed class SymbolTable
         Enums[name] = [.. members];
     }
 
-    public bool IsEnum(string name)
-    {
-        return Enums.ContainsKey(name);
-    }
+    public bool IsEnum(string name) => Enums.ContainsKey(name);
 
-    public bool IsEnum(ReadOnlySpan<char> name)
-    {
-        return Enums.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name);
-    }
-
-    public bool IsEnumMember(string e, string m)
-    {
-        return Enums.TryGetValue(e, out var ms) && ms.Contains(m);
-    }
+    public bool IsEnumMember(string e, string m) => Enums.TryGetValue(e, out var ms) && ms.Contains(m);
 
     // Union types: name -> variant list. Globally visible and not generic.
     public Dictionary<string, List<UnionVariant>> Unions { get; } = [];
@@ -330,44 +301,20 @@ internal sealed class SymbolTable
         Unions[name] = variants;
     }
 
-    public bool IsUnion(string name)
-    {
-        return Unions.ContainsKey(name);
-    }
+    public bool IsUnion(string name) => Unions.ContainsKey(name);
 
-    public bool IsUnion(ReadOnlySpan<char> name)
-    {
-        return Unions.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name);
-    }
-
-    public List<UnionVariant>? UnionDef(string name)
-    {
-        return Unions.GetValueOrDefault(name);
-    }
+    public List<UnionVariant>? UnionDef(string name) => Unions.GetValueOrDefault(name);
 
     #endregion
 
     #region Lookup
 
-    public bool IsClass(string name)
-    {
-        return _classes.ContainsKey(name);
-    }
+    public bool IsClass(string name) => _classes.ContainsKey(name);
 
-    public bool IsClass(ReadOnlySpan<char> name)
-    {
-        return _classes.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name);
-    }
+    public string? ClassModule(string name) => _classes.TryGetValue(name, out var s) ? s.Module : null;
 
-    public string? ClassModule(string name)
-    {
-        return _classes.TryGetValue(name, out var s) ? s.Module : null;
-    }
-
-    public Symbol? LookupMethod(string cls, string method)
-    {
-        return _methods.TryGetValue(new(cls, method), out var l) ? l[^1] : null;
-    }
+    public Symbol? LookupMethod(string cls, string method) =>
+        _methods.TryGetValue(new(cls, method), out var l) ? l[^1] : null;
 
     public IEnumerable<(string Name, string CName)> Externs()
     {
@@ -386,13 +333,11 @@ internal sealed class SymbolTable
 
     /// <summary>
     /// The last registered overload of the given operator on the class, or null. Every operator but
-    /// 'as' has at most one in a well-formed program, so this is the whole answer; for 'as', callers
+    /// 'as' has at most one in a well-formed program, so this is the whole answer. For 'as', callers
     /// picking among several should use OperatorOverloads.
     /// </summary>
-    public Symbol? LookupOperator(string cls, string op)
-    {
-        return _operators.TryGetValue(new(cls, op), out var l) ? l[^1] : null;
-    }
+    public Symbol? LookupOperator(string cls, string op) =>
+        _operators.TryGetValue(new(cls, op), out var l) ? l[^1] : null;
 
     /// <summary>
     /// The overload of the given operator with the given parameter count, or null. Unary and binary
@@ -406,25 +351,15 @@ internal sealed class SymbolTable
         return null;
     }
 
-    public IReadOnlyList<Symbol> OperatorOverloads(string cls, string op)
-    {
-        return _operators.TryGetValue(new(cls, op), out var l) ? l : [];
-    }
+    public IReadOnlyList<Symbol> OperatorOverloads(string cls, string op) =>
+        _operators.TryGetValue(new(cls, op), out var l) ? l : [];
 
-    public bool IsOverloadedOperator(string cls, string op)
-    {
-        return OperatorOverloads(cls, op).Count > 1;
-    }
+    public bool IsOverloadedOperator(string cls, string op) => OperatorOverloads(cls, op).Count > 1;
 
-    public IReadOnlyList<Symbol> MethodOverloads(string cls, string method)
-    {
-        return _methods.TryGetValue(new(cls, method), out var l) ? l : [];
-    }
+    public IReadOnlyList<Symbol> MethodOverloads(string cls, string method) =>
+        _methods.TryGetValue(new(cls, method), out var l) ? l : [];
 
-    public IReadOnlyList<Symbol> FuncDeclarations(string name)
-    {
-        return _funcs.TryGetValue(name, out var l) ? l : [];
-    }
+    public IReadOnlyList<Symbol> FuncDeclarations(string name) => _funcs.TryGetValue(name, out var l) ? l : [];
 
     public IReadOnlyList<Symbol> FuncOverloads(string name)
     {
@@ -439,10 +374,7 @@ internal sealed class SymbolTable
         return callable;
     }
 
-    public bool IsOverloadedMethod(string cls, string method)
-    {
-        return MethodOverloads(cls, method).Count > 1;
-    }
+    public bool IsOverloadedMethod(string cls, string method) => MethodOverloads(cls, method).Count > 1;
 
     public IEnumerable<string> MethodNames(string cls)
     {
@@ -450,34 +382,23 @@ internal sealed class SymbolTable
             if (key.Owner == cls) yield return key.Name;
     }
 
-    public bool IsOverloadedFunc(string name)
-    {
-        return FuncOverloads(name).Count > 1;
-    }
+    public bool IsOverloadedFunc(string name) => FuncOverloads(name).Count > 1;
 
-    public TypeSpec? FieldType(string cls, string field)
-    {
-        return _fields.TryGetValue(new(cls, field), out var s) ? s.Type : null;
-    }
+    public TypeSpec? FieldType(string cls, string field) =>
+        _fields.TryGetValue(new(cls, field), out var s) ? s.Type : null;
 
-    public bool IsField(string cls, string field)
-    {
-        return _fields.ContainsKey(new(cls, field));
-    }
+    public bool IsField(string cls, string field) => _fields.ContainsKey(new(cls, field));
 
     #endregion
 
     #region Visibility
 
-    // Class/method members declared private, accessible only from the declaring type.
+    // Class/method members declared private, so accessible only from the declaring type.
     public HashSet<MemberKey> PrivateMembers { get; } = [];
 
-    public bool IsPrivateMember(string owner, string member)
-    {
-        return PrivateMembers.Contains(new(owner, member));
-    }
+    public bool IsPrivateMember(string owner, string member) => PrivateMembers.Contains(new(owner, member));
 
-    // File-local free functions, registered per declaring file so unrelated files may
+    // File-local free functions. They are registered per declaring file so unrelated files may
     // reuse a name, and mangled uniquely so they never clash in the C output.
     private readonly Dictionary<(string File, string Name), List<Symbol>> _privateFuncs = [];
 
@@ -486,15 +407,11 @@ internal sealed class SymbolTable
         Bucket(_privateFuncs, (file, name)).Add(new Symbol(name, SymKind.FreeFunc, sig.ReturnType, null, sig) { Module = file });
     }
 
-    public Symbol? LookupPrivateFunc(string file, string name)
-    {
-        return _privateFuncs.TryGetValue((file, name), out var l) ? l[^1] : null;
-    }
+    public Symbol? LookupPrivateFunc(string file, string name) =>
+        _privateFuncs.TryGetValue((file, name), out var l) ? l[^1] : null;
 
-    public IReadOnlyList<Symbol> PrivateFuncOverloads(string file, string name)
-    {
-        return _privateFuncs.TryGetValue((file, name), out var l) ? l : [];
-    }
+    public IReadOnlyList<Symbol> PrivateFuncOverloads(string file, string name) =>
+        _privateFuncs.TryGetValue((file, name), out var l) ? l : [];
 
     #endregion
 

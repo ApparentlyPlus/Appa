@@ -2,10 +2,12 @@ namespace Appa;
 
 internal static class Finesse
 {
-    // [ThreadStatic] keeps concurrent in-process builds 
-	// (parallel tests) from interleaving each other's draws.
-    [ThreadStatic] private static Random? _randomTls;
-    private static Random _random => _randomTls ??= new Random();
+    [field: ThreadStatic]
+    private static Random _random
+    {
+        get => field ??= new Random();
+        set;
+    }
 
     /// <summary>
     /// Reseeds the header generator. Called once per build with a hash of the build's emitted content,
@@ -13,7 +15,7 @@ internal static class Finesse
     /// </summary>
     public static void Seed(int seed)
     {
-        _randomTls = new Random(seed);
+        _random = new Random(seed);
     }
 
     // Taglines include their own article so templates can use them directly.
@@ -350,15 +352,9 @@ internal static class Finesse
 		"The parser giveth and the parser taketh away.",
 	];
 
-    private static string Pick(string[] values)
-    {
-        return values[_random.Next(values.Length)];
-    }
+    private static string Pick(string[] values) => values[_random.Next(values.Length)];
 
-    private static string Sep(char c, int width)
-    {
-        return new string(c, width);
-    }
+    private static string Sep(char c, int width) => new string(c, width);
 
     public static string GenerateKewlHeader(string fileName)
 	{
@@ -380,14 +376,14 @@ internal static class Finesse
 			12 => GameOver(fileName),
 			13 => NightLog(fileName),
 			14 => StatusBoard(fileName),
-			_  => WarningLabel(fileName)
+			_ => WarningLabel(fileName)
 		};
 	}
 
     private static string Card(string fileName)
 	{
-		string tagline     = Pick(Taglines);
-		string fact        = Pick(Facts);
+		string tagline = Pick(Taglines);
+		string fact = Pick(Facts);
 		string observation = Pick(Observations);
 		string[] rows =
 		[
@@ -400,7 +396,7 @@ internal static class Finesse
 		int w = 60;
 		for (int i = 0; i < rows.Length; i++)
 			if (rows[i].Length > w) w = rows[i].Length;
-		string bar   = Sep('═', w + 2);
+		string bar = Sep('═', w + 2);
 		string blank = $"║{Sep(' ', w + 2)}║";
 		string Row(string s) => $"║ {s.PadRight(w)} ║";
 		return $"""
@@ -697,7 +693,7 @@ internal static class Finesse
 
     private static string StatusBoard(string fileName)
 	{
-		int w   = Math.Max(fileName.Length + 8, 50);
+		int w = Math.Max(fileName.Length + 8, 50);
 		string sep = Sep('=', w);
 		return $"""
 /*
@@ -738,7 +734,7 @@ internal static class Finesse
 
     private static string LegendaryHeader(string fileName)
 	{
-		int w   = Math.Max(fileName.Length + 14, 68);
+		int w = Math.Max(fileName.Length + 14, 68);
 		string bar = Sep('*', w);
 		return $"""
 /*

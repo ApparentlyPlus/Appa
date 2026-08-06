@@ -11,7 +11,16 @@ internal sealed class NameTable
     public ScopeTree? Scopes { get; set; }
 
     // Dense naming. Populated by the Densifier after reachability.
-    public Dictionary<string, string> Dense { get; set; } = [];
+    public Dictionary<string, string> Dense { get; private set; } = [];
+
+    // What each IR type spells itself as under the current naming.
+    public Dictionary<IrType, string> CTypes { get; private set; } = new(ReferenceEqualityComparer.Instance);
+
+    public void SetDense(Dictionary<string, string> map)
+    {
+        Dense = map;
+        CTypes = new Dictionary<IrType, string>(ReferenceEqualityComparer.Instance);
+    }
 
     // Instantiations the Monomorphizer stamped, which is the set that actually exists.
     public Dictionary<string, GenericKey> Stamped { get; } = [];
@@ -31,12 +40,12 @@ internal sealed class NameTable
 
     /// <summary>
     /// Drops what one front-end round decided, for the round replacing it. A round starts from the
-    /// unstamped programs again; what a name means doesn't change between them.
+    /// unstamped programs again. What a name means doesn't change between them.
     /// </summary>
     public void BeginRound()
     {
         Scopes = null;
-        Dense = [];
+        SetDense([]);
         Stamped.Clear();
         StampedByBase.Clear();
         Templates.Clear();
