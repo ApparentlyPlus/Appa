@@ -86,20 +86,16 @@ public class ParserDiagnosticsTests
         SingleFileCompile.Parse(src);   // throws ParseException on failure
     }
 
-    [Fact]
-    public void ProcessColonNeedsMode()
+    [Theory]
+    [InlineData("realm userspace { process App : foreground { } }")]
+    [InlineData("realm userspace { process App : sideways { } }")]
+    [InlineData("realm userspace { foreground process App : background { } }")]
+    public void ColonModeRejected(string src)
     {
-        var ex = Parse("realm userspace { process App : sideways { } }");
-        Assert.Equal(Codes.BadDeclHeader, ex.Code);
-        Assert.Contains("'foreground' or 'background'", ex.Message);
-    }
-
-    [Fact]
-    public void DuplicateProcessModeRejected()
-    {
-        var ex = Parse("realm userspace { foreground process App : background { } }");
-        Assert.Equal(Codes.BadDeclHeader, ex.Code);
-        Assert.Contains("mode specified twice", ex.Message);
+        var ex = Parse(src);
+        Assert.Equal(Codes.MissingProcessMode, ex.Code);
+        Assert.Contains("the deployment mode is written before 'process'", ex.Message);
+        Assert.Contains("foreground process App", Assert.Single(ex.Hints));
     }
 
     [Fact]
@@ -296,6 +292,5 @@ public class ParserDiagnosticsTests
     [InlineData("func F() { for (let int i = 0; i < 2; i = i + 1) { } }")]
     [InlineData("func F() { for (i = 0; i < 2; i = i + 1) { } }")]
     [InlineData("func F() { for (;;) { } }")]
-    public void ValidLoopFormsParse(string src) =>
-        Assert.NotEmpty(SingleFileCompile.Parse(src).Items);
+    public void ValidLoopFormsParse(string src) => Assert.NotEmpty(SingleFileCompile.Parse(src).Items);
 }

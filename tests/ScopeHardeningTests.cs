@@ -45,9 +45,10 @@ public class ScopeHardeningTests
 
     [Theory]
     [InlineData("int func F(int a) { return a; } int func F(bool b) { return 1; } realm kernel { entry func Main() { } }")]
-    [InlineData("realm kernel { foreground process A { class C { public int a; } } " +
-                "foreground process B { class C { public int b; } } entry func Main() { } }")]
-    [InlineData("realm kernel { foreground process P { } entry func Main() { } } realm userspace { foreground process P { } }")]
+    [InlineData("realm kernel { foreground process A { class C { public int a; } thread T { entry func R() { } } } " +
+                "foreground process B { class C { public int b; } thread T { entry func R() { } } } entry func Main() { } }")]
+    [InlineData("realm kernel { foreground process P { thread T { entry func R() { } } } entry func Main() { } } " +
+                "realm userspace { foreground process P { thread T { entry func R() { } } } }")]
     public void DistinctScopesOk(string src)
     {
         Assert.Empty(Errors(src));
@@ -89,7 +90,7 @@ public class ScopeHardeningTests
     /// <summary>
     /// A duplicate process is reported once and contributes nothing. It used to contribute
     /// everything when it happened to hold the only scoped declarations in the build, because the
-    /// rewrite that empties it was skipped as a no-op - so its names reached the emitter unqualified
+    /// rewrite that empties it was skipped as a no-op, so its names reached the emitter unqualified
     /// and collided with the root ones.
     /// </summary>
     [Theory]
@@ -107,8 +108,10 @@ public class ScopeHardeningTests
     [Fact]
     public void DuplicateProcessVsRoot()
     {
-        var errors = Errors("class A { public int r; } realm kernel { foreground process P { } " +
-                            "foreground process P { class A { public int y; } } entry func Main() { } }");
+        var errors = Errors("class A { public int r; } realm kernel { " +
+                            "foreground process P { thread T { entry func R() { } } } " +
+                            "foreground process P { class A { public int y; } thread U { entry func R() { } } } " +
+                            "entry func Main() { } }");
         Assert.Single(errors);
         Assert.Contains("process 'P' is already declared", errors[0], StringComparison.Ordinal);
     }
@@ -196,7 +199,8 @@ public class ScopeHardeningTests
     [InlineData("realm kernel { entry func Main() { } void func F() { Main(); } }", Codes.CallToEntry)]
     [InlineData("realm kernel { entry func Main() { } void func F() { let func() -> void f = Main; } }", Codes.CallToEntry)]
     [InlineData("realm kernel { entry func Main() { } entry func Main() { } }", Codes.DuplicateName)]
-    [InlineData("realm kernel { entry func Main() { } entry func Other() { } }", Codes.DuplicateName)]
+    [InlineData("realm kernel { entry func Main() { } entry func Other() { } }", Codes.DuplicateEntry)]
+    [InlineData("realm kernel { entry func Main() { } } realm kernel { entry func Other() { } }", Codes.DuplicateEntry)]
     public void EntryFuncUnreachableAndUnique(string src, string code)
     {
         Assert.Contains(Errors(src), e => e.StartsWith(code, StringComparison.Ordinal));

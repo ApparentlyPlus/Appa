@@ -371,4 +371,99 @@ public class MultiFileTests
         Assert.Null(r.Crash);
         Assert.DoesNotContain(r.Diag!.All, d => d.Code == Codes.UnmarkedShadow);
     }
+
+    #region A file-local function displacing an imported one
+
+    /// <summary>
+    /// Runs a two-file project and hands back its diagnostics.
+    /// </summary>
+    private static IReadOnlyList<Diagnostic> Diagnose(string lib, string main)
+    {
+        var c = new MultiFileCase("shadow/private",
+        [
+            ("src/lib.g", lib),
+            ("src/main.g", main),
+        ], Expect.Any);
+
+        using var work = TempDir.Create("appa-multifile-");
+        var r = Build(c, work);
+        Assert.Null(r.Crash);
+        return r.Diag!.All;
+    }
+
+    [Fact]
+    public void PrivateShadowingAnImportIsReported()
+    {
+        var d = Assert.Single(Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\nprivate int func Clamp(int v) { return v + 1; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1); } }\n"),
+            x => x.Code == Codes.ShadowedFunction);
+
+        Assert.Equal(Severity.Warning, d.Severity);
+        Assert.Contains("'Clamp' shadows the 'Clamp' declared in 'lib'", d.Message);
+        Assert.Contains(d.Hints, h => h.Contains("lib.Clamp(...)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ReportedAtTheDeclaration()
+    {
+        var all = Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\nprivate int func Clamp(int v) { return v + 1; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1) + Clamp(2) + Clamp(3); } }\n");
+
+        var d = Assert.Single(all, x => x.Code == Codes.ShadowedFunction);
+        Assert.EndsWith("main.g", d.Loc.File, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OverloadsReportOnce()
+    {
+        var all = Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\n" +
+            "private int func Clamp(int v) { return v; }\n" +
+            "private int func Clamp(int v, int w) { return v + w; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1); } }\n");
+
+        Assert.Single(all, d => d.Code == Codes.ShadowedFunction);
+    }
+
+    [Fact]
+    public void ShadowsAnnotationSettlesIt()
+    {
+        var all = Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\n@shadows\nprivate int func Clamp(int v) { return v + 1; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1); let int b = lib.Clamp(2); } }\n");
+
+        Assert.DoesNotContain(all, d => d.Code == Codes.ShadowedFunction);
+        Assert.DoesNotContain(all, d => d.Severity == Severity.Error);
+    }
+
+    [Fact]
+    public void ShadowsAnnotationDisplacingNothingRejected()
+    {
+        var all = Diagnose(
+            "int func Other() { return 1; }",
+            "import \"src/lib.g\";\n@shadows\nprivate int func Solo(int v) { return v; }\n" +
+            "realm userspace { entry func Main() { let int a = Solo(1); } }\n");
+
+        Assert.Contains(all, d => d.Code == Codes.UnmarkedShadow && d.Severity == Severity.Error);
+    }
+
+    [Theory]
+    [InlineData("import \"src/lib.g\";\nprivate int func Solo(int v) { return v; }\n", false)]
+    [InlineData("private int func Clamp(int v) { return v; }\n", false)]
+    public void NoWarningWithoutADisplacement(string prelude, bool expected)
+    {
+        var all = Diagnose(
+            "int func Clamp(int v) { return v; }",
+            prelude + "realm userspace { entry func Main() { } }\n");
+
+        Assert.Equal(expected, all.Any(d => d.Code == Codes.ShadowedFunction));
+    }
+
+    #endregion
 }

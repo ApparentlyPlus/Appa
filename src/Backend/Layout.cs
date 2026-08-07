@@ -122,8 +122,8 @@ internal static class Layout
 
     /// <summary>
     /// Builds the userspace launcher that creates processes and spawns their threads through
-    /// environment bindings, so porting the OS is an edit to env.*.g and never to this file. I didn't hardcode any C
-    /// names here; everything comes from whatever @intrinsic binds.
+    /// environment bindings, so porting the OS is an edit to env.*.g and never to this file. I didn't
+    /// hardcode any C names here; everything comes from whatever @intrinsic binds.
     /// </summary>
     private static string Launcher(IReadOnlyList<IrProcess> procs, SymbolTable sym, bool ownUnit)
     {
