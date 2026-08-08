@@ -4,12 +4,12 @@ using Appa;
 
 /// <summary>
 /// Downloads envs/ and libgata/ from the Gata repo once per run into a temp directory, so BootTests
-/// needs no checked-in duplicate of env.GatOS.g. Only when the toolchain is installed - BootTests
+/// needs no checked-in duplicate of env.GatOS.g. Only when the toolchain is installed. BootTests
 /// skips otherwise, so the fetch would be wasted.
 /// </summary>
 public sealed class BootFixture : IAsyncLifetime
 {
-    private string? _root;
+    private Scratch? _root;
 
     /// <summary>
     /// The downloaded envs/ directory, or null if the toolchain wasn't installed.
@@ -25,9 +25,9 @@ public sealed class BootFixture : IAsyncLifetime
     {
         if (!ToolchainProbe.HasGatOSToolchain()) return;
 
-        _root = Directory.CreateTempSubdirectory("appa-boot-fixture-").FullName;
-        EnvsDir = Path.Combine(_root, "envs");
-        LibgataDir = Path.Combine(_root, "libgata");
+        _root = Scratch.Create("appa-boot-fixture-");
+        EnvsDir = _root.Combine("envs");
+        LibgataDir = _root.Combine("libgata");
 
         using var client = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(2) };
         await GitHubDirDownloader.DownloadDirectoriesAsync(
@@ -38,7 +38,7 @@ public sealed class BootFixture : IAsyncLifetime
 
     public ValueTask DisposeAsync()
     {
-        if (_root != null) try { Directory.Delete(_root, recursive: true); } catch { }
+        _root?.Dispose();
         return ValueTask.CompletedTask;
     }
 }

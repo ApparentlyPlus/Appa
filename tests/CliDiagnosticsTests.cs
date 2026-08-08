@@ -8,12 +8,12 @@ public class CliDiagnosticsTests
     /// <summary>
     /// Creates a project tree with an environment and an entry, and optionally a .gconf.
     /// </summary>
-    private static TempDir Project(string? gconf)
+    private static Scratch Project(string? gconf)
     {
         string? gata = HostedRun.FindGataCheckout();
         Assert.NotNull(gata);
 
-        var work = TempDir.Create("appa-cli-diag-");
+        var work = Scratch.Create("appa-cli-diag-");
         Directory.CreateDirectory(work.Combine("src"));
         File.WriteAllText(work.Combine("src", "main.g"), "realm userspace { entry func Main() { } }");
         File.Copy(Path.Combine(gata, "envs", "env.hosted.g"), work.Combine("env.g"));
@@ -43,7 +43,7 @@ public class CliDiagnosticsTests
         using var work = Project(gconf: null);
         string got = Run("build --env env.g --entry src/main.g", work.Path);
         Assert.Contains("--pure-transpile", got);
-        Assert.DoesNotContain("run 'appa init'", got);
+        Assert.DoesNotContain("run 'appa new <name>'", got);
     }
 
     [Fact]
@@ -56,10 +56,10 @@ public class CliDiagnosticsTests
     }
 
     [Fact]
-    public void NoArgsPointsAtInit()
+    public void NoArgsPointsAtNew()
     {
         using var work = Project(gconf: null);
-        Assert.Contains("run 'appa init'", Run("check", work.Path));
+        Assert.Contains("run 'appa new <name>'", Run("check", work.Path));
     }
 
     [Theory]
@@ -80,8 +80,7 @@ public class CliDiagnosticsTests
         if (gata == null) return;
 
         using var work = Project("<appa><TargetBackend>Hosted</TargetBackend></appa>");
-        File.WriteAllText(work.Combine("src", "main.g"),
-            "realm userspace { entry func Main() { let int unusedLocal = 1; } }");
+        File.WriteAllText(work.Combine("src", "main.g"), "realm userspace { entry func Main() { let int unusedLocal = 1; } }");
 
         string stdlib = $"--stdlib \"{Path.Combine(gata, "libgata")}\"";
         Assert.Contains("--werror", Run($"check . {stdlib} --werror", work.Path));
@@ -90,10 +89,10 @@ public class CliDiagnosticsTests
     }
 
     /// <summary>
-    /// The project 'appa init' writes has to compile. It didn't: the starter main.g still used the
+    /// The project 'appa new' writes has to compile. It didn't: the starter main.g still used the
     /// pre-realm 'kernel { }' and 'user { }' block syntax, so the very first thing a new user runs
     /// after creating a project was a syntax error in code they had not written. The book was swept
-    /// for that spelling; the template it was generated alongside was not.
+    /// for that spelling. The template it was generated alongside was not.
     /// </summary>
     [Fact]
     public void FreshProjectChecksClean()
@@ -101,8 +100,8 @@ public class CliDiagnosticsTests
         string? gata = HostedRun.FindGataCheckout();
         if (gata == null) return;
 
-        using var work = TempDir.Create("appa-init-");
-        string made = Run("init demo", work.Path);
+        using var work = Scratch.Create("appa-new-");
+        string made = Run("new demo", work.Path);
         Assert.Contains("Created", made);
 
         string got = Run($"check demo --stdlib \"{Path.Combine(gata, "libgata")}\"", work.Path);
@@ -176,12 +175,12 @@ public class CliDiagnosticsTests
     /// <summary>
     /// Writes a project whose classes hold each other in a reference cycle.
     /// </summary>
-    private static TempDir CycleProject(string source = CycleAtRoot)
+    private static Scratch CycleProject(string source = CycleAtRoot)
     {
         string? gata = HostedRun.FindGataCheckout();
         Assert.NotNull(gata);
 
-        var work = TempDir.Create("appa-cycle-");
+        var work = Scratch.Create("appa-cycle-");
         Directory.CreateDirectory(work.Combine("src"));
         File.WriteAllText(work.Combine("src", "main.g"), source);
         File.Copy(Path.Combine(gata, "envs", "env.hosted.g"), work.Combine("env.g"));
@@ -200,7 +199,7 @@ public class CliDiagnosticsTests
 
         Assert.Contains("warning[G101]", got);
         Assert.Contains("'Left', 'Right'", got);
-        // A location, not just a message: the file, and a real line in the source, not 0.
+        // Needs a location as well as a message: the file, and a real line in the source, not 0.
         Assert.Contains("main.g:", got);
         Assert.DoesNotContain("main.g:0:", got);
     }
@@ -268,7 +267,7 @@ public class CliDiagnosticsTests
         string? gata = HostedRun.FindGataCheckout();
         if (gata == null) return;
 
-        using var stdlib = TempDir.Create("appa-stdlib-");
+        using var stdlib = Scratch.Create("appa-stdlib-");
         foreach (var f in Directory.GetFiles(Path.Combine(gata, "libgata"), "*.g"))
             File.Copy(f, stdlib.Combine(Path.GetFileName(f)));
 
@@ -296,8 +295,7 @@ public class CliDiagnosticsTests
         Assert.DoesNotContain("Crate.g:", got);
 
         var appaDll = Path.Combine(AppContext.BaseDirectory, "Appa.dll");
-        var (code, output) = HostedRun.Run("dotnet",
-            $"\"{appaDll}\" check . --stdlib \"{stdlib.Path}\" --werror", work.Path);
+        var (code, output) = HostedRun.Run("dotnet", $"\"{appaDll}\" check . --stdlib \"{stdlib.Path}\" --werror", work.Path);
         Assert.True(code != 0, $"--werror let a library-closed cycle through with exit 0:\n{output}");
     }
 
@@ -330,12 +328,12 @@ public class CliDiagnosticsTests
 
     /// <summary>
     /// Builds a project whose entry function does <paramref name="body"/> to a class reference,
-    /// against the real libgata - so 'retain'/'release' are the standard library's own intrinsics
+    /// against the real libgata, so 'retain'/'release' are the standard library's own intrinsics
     /// and the operand is a managed reference, not a raw pointer.
     /// </summary>
     private static string RunArcBody(string body, string gata)
     {
-        using var work = TempDir.Create("appa-arc-unsafe-");
+        using var work = Scratch.Create("appa-arc-unsafe-");
         Directory.CreateDirectory(work.Combine("src"));
         File.WriteAllText(work.Combine("src", "main.g"), $$"""
             import Console;
@@ -398,7 +396,7 @@ public class CliDiagnosticsTests
         string? gata = HostedRun.FindGataCheckout();
         if (gata == null) return;
 
-        using var work = TempDir.Create("appa-strkey-");
+        using var work = Scratch.Create("appa-strkey-");
         Directory.CreateDirectory(work.Combine("src"));
         File.WriteAllText(work.Combine("src", "main.g"), $$"""
             import Console;
@@ -427,12 +425,12 @@ public class CliDiagnosticsTests
     /// A generic container holding our own union, which drags libgata's internals
     /// into the analyses: every retain into List's raw storage, and its generated '=='.
     /// </summary>
-    private static TempDir LibraryWarningProject()
+    private static Scratch LibraryWarningProject()
     {
         string? gata = HostedRun.FindGataCheckout();
         Assert.NotNull(gata);
 
-        var work = TempDir.Create("appa-libwarn-");
+        var work = Scratch.Create("appa-libwarn-");
         Directory.CreateDirectory(work.Combine("src"));
         File.WriteAllText(work.Combine("src", "main.g"), """
             import Console;

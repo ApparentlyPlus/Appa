@@ -9,7 +9,7 @@ using System.Diagnostics;
 internal static class ToolchainProbe
 {
     /// <summary>
-    /// True if the GatOS cross toolchain, libgata, and QEMU are installed (via 'appa setup').
+    /// True if the GatOS cross toolchain, libgata, and QEMU are installed (via 'appa install').
     /// </summary>
     public static bool HasGatOSToolchain() =>
         Directory.Exists(AppaPaths.ToolchainDir) && File.Exists(AppaPaths.Gcc()) &&
@@ -17,7 +17,7 @@ internal static class ToolchainProbe
         CanStart(AppaPaths.QemuExe, "--version");
 
     /// <summary>
-    /// Starts a process and returns true if it launched and exited, regardless of exit code - false
+    /// Starts a process and returns true if it launched and exited, regardless of exit code. False
     /// only when the executable itself could not be found/run.
     /// </summary>
     private static bool CanStart(string exe, string args)

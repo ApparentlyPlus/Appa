@@ -79,8 +79,7 @@ public class FinalSweepTests
     [Fact]
     public void NewOnEnumHints()
     {
-        var d = AssertOne(Codes.NewOnNonClass,
-            "enum E { X } realm kernel { entry func Main() { let E e = new E(); } }");
+        var d = AssertOne(Codes.NewOnNonClass, "enum E { X } realm kernel { entry func Main() { let E e = new E(); } }");
         Assert.Contains("enum", d.Message);
         Assert.Contains(d.Hints, h => h.Contains("Member"));
     }
@@ -140,8 +139,7 @@ public class FinalSweepTests
     [Fact]
     public void ScopedUnionResolvesExplicitly()
     {
-        AssertClean("realm kernel { union U[T] { A(T v), B }\n" +
-                    " entry func Main() { let U[int] u = U[int].B(); } }");
+        AssertClean("realm kernel { union U[T] { A(T v), B }\n" + " entry func Main() { let U[int] u = U[int].B(); } }");
     }
 
     [Fact]
@@ -182,8 +180,7 @@ public class FinalSweepTests
     [Fact]
     public void NoRelationalSilent()
     {
-        AssertNoDiagnostic(Codes.PartialOperatorSet,
-            "class V { public int n; } realm kernel { entry func Main() { } }");
+        AssertNoDiagnostic(Codes.PartialOperatorSet, "class V { public int n; } realm kernel { entry func Main() { } }");
     }
 
     #endregion
@@ -262,7 +259,7 @@ public class FinalSweepTests
     [Fact]
     public void LibraryPathsNotSiblings()
     {
-        using var root = TempDir.Create("appa-libpred-");
+        using var root = Scratch.Create("appa-libpred-");
         string lib = Path.Combine(root.Path, "libgata");
         string sibling = Path.Combine(root.Path, "libgata-extra");
         Directory.CreateDirectory(lib);
