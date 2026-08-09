@@ -104,8 +104,7 @@ internal static class HostedRun
             try
             {
                 using var probe = Scratch.Create("appa-libm-probe-");
-                File.WriteAllText(probe.Combine("p.c"),
-                    "#include <math.h>\nint main(void){return (int)sqrt(4.0) - 2;}");
+                File.WriteAllText(probe.Combine("p.c"), "#include <math.h>\nint main(void){return (int)sqrt(4.0) - 2;}");
                 var (code, _) = Run(cc, "-o probe p.c -lm", probe.Path);
                 if (code != 0) answer = "";
             }
@@ -151,15 +150,13 @@ internal static class HostedRun
         }
     }
 
-    // Whether a given compiler can actually link a sanitized binary
+    // Whether a given compiler can actually produce a runnable sanitized binary
     private static readonly Dictionary<string, bool> _sanitizerProbe = [];
 
     private const string SanitizerFlags = "-fsanitize=address,undefined -fno-omit-frame-pointer";
 
     /// <summary>
-    /// Returns true if the host toolchain can compile and link with ASan/UBSan. A compiler that
-    /// accepts the flag but has no runtime library to link against fails here instead of turning
-    /// every later test red.
+    /// Returns true if the host toolchain can compile, link <em>and run</em> with ASan/UBSan.
     /// </summary>
     public static bool SupportsSanitizers(string cc)
     {
@@ -171,8 +168,15 @@ internal static class HostedRun
             {
                 using var probe = Scratch.Create("appa-asan-probe-");
                 File.WriteAllText(probe.Combine("p.c"), "int main(void){return 0;}");
-                var (code, _) = Run(cc, $"{SanitizerFlags} -o probe p.c", probe.Path);
-                answer = code == 0;
+                string exe = probe.Combine("probe");
+                var (code, _) = Run(cc, $"{SanitizerFlags} -o \"{exe}\" p.c", probe.Path);
+                if (code != 0) answer = false;
+                else
+                {
+                    var (runCode, _) = Run(exe, "", probe.Path,
+                        new Dictionary<string, string> { ["ASAN_OPTIONS"] = "detect_leaks=0" });
+                    answer = runCode == 0;
+                }
             }
             catch { answer = false; }
             _sanitizerProbe[cc] = answer;
@@ -245,7 +249,7 @@ internal static class HostedRun
 
     /// <summary>
     /// Asserts the program ran to completion with no sanitizer report: no use-after-free, double
-    /// free or undefined behaviour. Leaks aren't this check's job - they are caught
+    /// free or undefined behaviour. Leaks aren't this check's job. They are caught
     /// deterministically instead.
     /// </summary>
     public static void AssertClean(Result r)
@@ -260,7 +264,7 @@ internal static class HostedRun
 
     /// <summary>
     /// Standard POSIX shell exit code when a command isn't found - we use this to skip gracefully. A caller probing
-    /// for an optional tool reads the exit code; Process.Start reports a missing binary by throwing
+    /// for an optional tool reads the exit code. Process.Start reports a missing binary by throwing
     /// instead, so every one of those probes used to sail past its guard and fail later as a crash.
     /// </summary>
     public const int NotFound = 127;

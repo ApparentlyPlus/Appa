@@ -47,7 +47,7 @@ public class MathFidelityTests
     /// <summary>
     /// The values worth testing: IEEE special cases, the exact thresholds fdlibm's own branch
     /// structure keys on, and both sides of every one of them. A uniform random sample would
-    /// essentially never land on these, and they are where the branch selection goes wrong.
+    /// almost never land on these, and they are where the branch selection goes wrong.
     /// </summary>
     private static double[] Inputs()
     {
@@ -117,30 +117,50 @@ public class MathFidelityTests
         g.AppendLine("    Console.PrintLine($\"{t} {((b >> 32) & 0xFFFFFFFFULL) as int64} " +
                      "{(b & 0xFFFFFFFFULL) as int64}\");");
         g.AppendLine("}");
-        g.AppendLine("realm userspace {");
-        g.AppendLine("entry func Main() {");
-
         c.AppendLine("#include <math.h>\n#include <stdio.h>\n#include <stdint.h>\n#include <string.h>");
         c.AppendLine("static void emit(const char* t, double r){uint64_t b;memcpy(&b,&r,8);" +
                      "printf(\"%s %lld %lld\\n\",t,(long long)((b>>32)&0xFFFFFFFFULL)," +
                      "(long long)(b&0xFFFFFFFFULL));}");
         c.AppendLine("static double frombits(uint64_t u){double d;memcpy(&d,&u,8);return d;}");
-        c.AppendLine("int main(void){");
 
+        var gCalls = new List<string>();
+        var cCalls = new List<string>();
         for (int i = 0; i < xs.Length; i++)
             foreach (var (gn, cn, _) in Unary)
             {
-                g.AppendLine($"    emit(\"{gn}/{i}\", Math.{gn}(frombits({Hex(xs[i])})));");
-                c.AppendLine($"    emit(\"{gn}/{i}\", {cn}(frombits({Hex(xs[i])})));");
+                gCalls.Add($"    emit(\"{gn}/{i}\", Math.{gn}(frombits({Hex(xs[i])})));");
+                cCalls.Add($"    emit(\"{gn}/{i}\", {cn}(frombits({Hex(xs[i])})));");
             }
         for (int i = 0; i < pairs.Count; i++)
             foreach (var (gn, cn, _) in Binary)
             {
-                g.AppendLine($"    emit(\"{gn}/{i}\", Math.{gn}(frombits({Hex(pairs[i].A)}), " +
-                             $"frombits({Hex(pairs[i].B)})));");
-                c.AppendLine($"    emit(\"{gn}/{i}\", {cn}(frombits({Hex(pairs[i].A)}), " +
-                             $"frombits({Hex(pairs[i].B)})));");
+                gCalls.Add($"    emit(\"{gn}/{i}\", Math.{gn}(frombits({Hex(pairs[i].A)}), " + $"frombits({Hex(pairs[i].B)})));");
+                cCalls.Add($"    emit(\"{gn}/{i}\", {cn}(frombits({Hex(pairs[i].A)}), " + $"frombits({Hex(pairs[i].B)})));");
             }
+
+        const int PerPart = 250;
+        int parts = (gCalls.Count + PerPart - 1) / PerPart;
+        for (int p = 0; p < parts; p++)
+        {
+            g.AppendLine($"void func Part{p}() {{");
+            c.AppendLine($"static void part{p}(void){{");
+            for (int i = p * PerPart; i < Math.Min(gCalls.Count, (p + 1) * PerPart); i++)
+            {
+                g.AppendLine(gCalls[i]);
+                c.AppendLine(cCalls[i]);
+            }
+            g.AppendLine("}");
+            c.AppendLine("}");
+        }
+
+        g.AppendLine("realm userspace {");
+        g.AppendLine("entry func Main() {");
+        c.AppendLine("int main(void){");
+        for (int p = 0; p < parts; p++)
+        {
+            g.AppendLine($"    Part{p}();");
+            c.AppendLine($"    part{p}();");
+        }
         g.AppendLine("}\n}");
         c.AppendLine("return 0;}");
 
@@ -149,8 +169,7 @@ public class MathFidelityTests
 
         using var work = Scratch.Create("appa-libm-ref-");
         File.WriteAllText(work.Combine("ref.c"), c.ToString());
-        var (refCode, refOut) = HostedRun.Run(cc,
-            $"-std=c11 -O1 -o ref ref.c {HostedRun.MathLib(cc)}", work.Path);
+        var (refCode, refOut) = HostedRun.Run(cc, $"-std=c11 -O1 -o ref ref.c {HostedRun.MathLib(cc)}", work.Path);
         Assert.True(refCode == 0, $"the libm reference program did not compile:\n{refOut}");
         var (runCode, refText) = HostedRun.Run(work.Combine("ref"), "", work.Path);
         Assert.True(runCode == 0, $"the libm reference program exited {runCode}");
@@ -194,13 +213,12 @@ public class MathFidelityTests
 
     /// <summary>
     /// Distance in representable steps. Bit patterns are mapped to a monotone integer first so
-    /// that the distance is a subtraction even across zero; NaN compares equal only to NaN.
+    /// that the distance is a subtraction even across zero. NaN compares equal only to NaN.
     /// </summary>
     private static long Ulps(ulong a, ulong b)
     {
         if (IsNaN(a) || IsNaN(b)) return IsNaN(a) && IsNaN(b) ? 0 : long.MaxValue;
-        static long Order(ulong x) =>
-            (x & 0x8000000000000000UL) != 0 ? -(long)(x & 0x7FFFFFFFFFFFFFFFUL) : (long)x;
+        static long Order(ulong x) => (x & 0x8000000000000000UL) != 0 ? -(long)(x & 0x7FFFFFFFFFFFFFFFUL) : (long)x;
         return Math.Abs(Order(a) - Order(b));
     }
 }
