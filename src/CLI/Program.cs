@@ -29,7 +29,7 @@ try
         case "-h": PrintHelp(); break;
         case "version":
         case "--version":
-        case "-v": Console.WriteLine($"appa {AppaVersion.Current}"); break;
+        case "-v": Console.WriteLine($"Appa {AppaVersion.Current}"); break;
         default:
             Log.Error($"unknown command '{args[0]}'",
                 args[0] == "setup" ? "'appa setup' is now 'appa install'"
@@ -124,8 +124,8 @@ static void RunNew(string[] args)
 #region appa clean
 
 /// <summary>
-/// Removes the directories a build writes into the project root - transpilation/, artifacts/, and
-/// build/ - leaving sources and the .gconf untouched.
+/// Removes the directories a build writes into the project root: transpilation/, artifacts/, and
+/// build/, leaving sources and the .gconf untouched.
 /// </summary>
 static void RunClean(string[] args)
 {
@@ -134,24 +134,23 @@ static void RunClean(string[] args)
         if (a.StartsWith("--")) Cli.Fail($"unknown option '{a}'");
         else dirArg = a;
 
-    string projectRoot = Path.GetFullPath(dirArg ?? ".");
-    if (!Directory.Exists(projectRoot)) Cli.Fail($"'{dirArg}' does not exist");
+    string root = Path.GetFullPath(dirArg ?? ".");
+    if (!Directory.Exists(root)) Cli.Fail($"'{dirArg}' does not exist");
 
     string? manifestPath = null;
-    try { manifestPath = ManifestReader.Discover(projectRoot); }
+    try { manifestPath = ManifestReader.Discover(root); }
     catch (ManifestError e) { Cli.Fail(e.Message); }
     if (manifestPath == null)
-        Cli.Fail($"no <project>.gconf found in {projectRoot}",
-                 "clean only removes build output from a project directory");
+        Cli.Fail($"no <project>.gconf found in {root}", "clean only removes build output from a project directory");
 
     Console.WriteLine();
-    Console.WriteLine($"{C.EMBER}Cleaning{C.NC} {Path.GetFileNameWithoutExtension(manifestPath)} {C.DIM}({projectRoot}){C.NC}");
+    Console.WriteLine($"{C.EMBER}Cleaning{C.NC} {Path.GetFileNameWithoutExtension(manifestPath)} {C.DIM}({root}){C.NC}");
     Console.WriteLine();
 
     int removed = 0;
     foreach (var name in Cli.GeneratedDirs)
     {
-        string path = Path.Combine(projectRoot, name);
+        string path = Path.Combine(root, name);
         if (!Directory.Exists(path)) continue;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try { Directory.Delete(path, true); }
@@ -181,7 +180,7 @@ static void RunClean(string[] args)
 static void RunBuild(string[] args, bool doRun)
 {
     string? manifestArg = null, envOverride = null, entryOverride = null, stdlibOverride = null;
-    bool warnAsError = false, headless = false, pureTranspile = false, emitSourcemap = false;
+    bool werror = false, headless = false, pureTranspile = false, emitSourcemap = false;
     int? timeout = null;
 
     for (int i = 0; i < args.Length; i++)
@@ -190,7 +189,7 @@ static void RunBuild(string[] args, bool doRun)
             case "--env" when i+1 < args.Length: envOverride = args[++i]; break;
             case "--entry" when i+1 < args.Length: entryOverride = args[++i]; break;
             case "--stdlib" when i+1 < args.Length: stdlibOverride = args[++i]; break;
-            case "--werror": warnAsError = true; break;
+            case "--werror": werror = true; break;
             case "headless":
             case "--headless": headless = RunOnly(args[i]); break;
             case "--pure-transpile": pureTranspile = true; break;
@@ -210,7 +209,7 @@ static void RunBuild(string[] args, bool doRun)
     }
 
     bool looseTranspile = pureTranspile && envOverride != null && entryOverride != null;
-    var (manifest, envPath, entryPath, projectRoot, stdlibDir) = Cli.ResolveInputs(
+    var (manifest, envPath, entryPath, root, stdlibDir) = Cli.ResolveInputs(
         manifestArg, envOverride, entryOverride, stdlibOverride, looseTranspile,
         "--pure-transpile --env <file> --entry <file>", "--pure-transpile --env --entry");
 
@@ -220,7 +219,7 @@ static void RunBuild(string[] args, bool doRun)
         Console.WriteLine($"{C.EMBER}Building{C.NC} {C.DIM}(--pure-transpile){C.NC}");
     Console.WriteLine();
 
-    var (module, sourcemap, caps, diag) = RunFrontEnd(envPath, entryPath, projectRoot, stdlibDir, manifest, warnAsError);
+    var (module, sourcemap, caps, diag) = RunFrontEnd(envPath, entryPath, root, stdlibDir, manifest, werror);
 
     var output = Layout.Compose(new Emitter(module, diag).Build(), module.Symbols);
 
@@ -236,7 +235,7 @@ static void RunBuild(string[] args, bool doRun)
         Log.Warn("'appa run' only launches a GatOS image; there is nothing to boot here (this build just writes C)");
     if (!emitIso)
     {
-        string outDir = Path.Combine(projectRoot, Cli.TranspileDir);
+        string outDir = Path.Combine(root, Cli.TranspileDir);
         Cli.WriteOutputs(output, outDir);
         if (emitSourcemap) Cli.WriteSourcemap(sourcemap, outDir);
         Console.WriteLine();
@@ -245,9 +244,9 @@ static void RunBuild(string[] args, bool doRun)
         return;
     }
 
-    if (emitSourcemap) Cli.WriteSourcemap(sourcemap, projectRoot);
+    if (emitSourcemap) Cli.WriteSourcemap(sourcemap, root);
     var defines = Toolchain.CapabilityDefines(caps, manifest!);
-    Toolchain.BuildGatOSImage(output, manifest!, projectRoot, defines, Toolchain.CapabilitiesNote(caps, manifest!), doRun, headless, timeout);
+    Toolchain.BuildGatOSImage(output, manifest!, root, defines, Toolchain.CapabilitiesNote(caps, manifest!), doRun, headless, timeout);
 }
 
 #endregion
@@ -261,7 +260,7 @@ static void RunBuild(string[] args, bool doRun)
 static void RunCheck(string[] args)
 {
     string? manifestArg = null, envOverride = null, entryOverride = null, stdlibOverride = null;
-    bool warnAsError = false;
+    bool werror = false;
 
     for (int i = 0; i < args.Length; i++)
         switch (args[i])
@@ -269,7 +268,7 @@ static void RunCheck(string[] args)
             case "--env" when i + 1 < args.Length: envOverride = args[++i]; break;
             case "--entry" when i + 1 < args.Length: entryOverride = args[++i]; break;
             case "--stdlib" when i + 1 < args.Length: stdlibOverride = args[++i]; break;
-            case "--werror": warnAsError = true; break;
+            case "--werror": werror = true; break;
             default:
                 if (args[i].StartsWith("--")) Cli.Fail($"unknown option '{args[i]}'");
                 else manifestArg = args[i];
@@ -277,7 +276,7 @@ static void RunCheck(string[] args)
         }
 
     bool loose = envOverride != null && entryOverride != null;
-    var (manifest, envPath, entryPath, projectRoot, stdlibDir) = Cli.ResolveInputs(
+    var (manifest, envPath, entryPath, root, stdlibDir) = Cli.ResolveInputs(
         manifestArg, envOverride, entryOverride, stdlibOverride, loose,
         "--env <file> --entry <file>", "--env --entry");
 
@@ -287,7 +286,7 @@ static void RunCheck(string[] args)
         Console.WriteLine($"{C.EMBER}Checking{C.NC} {C.DIM}(--env/--entry){C.NC}");
     Console.WriteLine();
 
-    RunFrontEnd(envPath, entryPath, projectRoot, stdlibDir, manifest, warnAsError);
+    RunFrontEnd(envPath, entryPath, root, stdlibDir, manifest, werror);
 }
 
 /// <summary>
@@ -295,11 +294,10 @@ static void RunCheck(string[] args)
 /// environment/floor/structure, then report diagnostics.
 /// </summary>
 static (IrModule Module, IReadOnlyDictionary<string, string> Sourcemap, CapabilityScan Caps, DiagnosticBag Diag)
-    RunFrontEnd(string envPath, string entryPath, string projectRoot, string stdlibDir,
-                Manifest? manifest, bool warnAsError)
+    RunFrontEnd(string envPath, string entryPath, string root, string stdlibDir, Manifest? manifest, bool werror)
 {
     var inputFiles = new List<string> { Path.GetFullPath(envPath), Path.GetFullPath(entryPath) };
-    var (programs, attempted, imports, diag) = Pipeline.Transpile(inputFiles, projectRoot, stdlibDir);
+    var (programs, attempted, imports, diag) = Pipeline.Transpile(inputFiles, root, stdlibDir);
     bool loaded = !diag.HasErrors;
     int afterLoad = diag.All.Count;
 
@@ -309,7 +307,7 @@ static (IrModule Module, IReadOnlyDictionary<string, string> Sourcemap, Capabili
     if (!loaded)
     {
         diag.TruncateTo(afterLoad);
-        Pipeline.ReportGataFiles(attempted, diag, warnAsError, stdlibDir);
+        Pipeline.ReportGataFiles(attempted, diag, werror, stdlibDir);
         return (module, sourcemap, caps, diag);
     }
 
@@ -323,7 +321,7 @@ static (IrModule Module, IReadOnlyDictionary<string, string> Sourcemap, Capabili
         diag.Error(Codes.KernelBlockInHosted, "<environment>", TextSpan.None,
             "the active environment declares a kernel preamble, which is not allowed for a Hosted build");
     if (!diag.HasErrors) Pipeline.WarnReferenceCycles(module, diag, programs, stdlibDir);
-    Pipeline.ReportGataFiles(attempted, diag, warnAsError, stdlibDir);
+    Pipeline.ReportGataFiles(attempted, diag, werror, stdlibDir);
 
     return (module, sourcemap, caps, diag);
 }
@@ -340,30 +338,30 @@ static string[] Commands() => ["install", "update", "new", "check", "build", "ru
 
 /// <summary>
 /// Prints the top-level usage: commands, options, and examples. The text is data, laid out by Fmt
-/// against the real terminal width - no line in here is wrapped or padded by hand.
+/// against the real terminal width. No line in here is wrapped or padded by hand.
 /// </summary>
 static void PrintHelp()
 {
-    Console.WriteLine();
-    Console.WriteLine($"{C.EMBER}appa{C.NC} {AppaVersion.Current} {C.DIM}- the Gata language compiler for GatOS{C.NC}");
+    Banner.Print();
+    Fmt.Para($"{C.DIM}The Gata language compiler for GatOS. Invoked as {C.NC}appa{C.DIM}.{C.NC}");
 
     Fmt.Section("Commands");
     Fmt.Table([
         ("appa install",              "Install the GatOS toolchain, template, and libgata"),
-        ("appa update",               "Re-download the GatOS bundle and self-update appa"),
+        ("appa update",               "Re-download the GatOS bundle and self-update Appa"),
         ("appa new <name>",           "Create a GatOS project"),
         ("appa check [project]",      "Lex, parse, and type-check only - reports errors, emits nothing"),
         ("appa build [project]",      "Build the project described by its .gconf into an ISO"),
         ("appa run [project]",        "Build the ISO, then launch it in QEMU"),
         ("appa clean [project]",      $"Remove {string.Join("/, ", Cli.GeneratedDirs)}/"),
-        ("appa --version / -v",       "Print the appa version"),
+        ("appa --version / -v",       "Print the Appa version"),
     ]);
     Console.WriteLine();
     Fmt.Para($"{C.DIM}A project argument is a directory or a path to its .gconf; the default is the current directory.{C.NC}");
 
     Fmt.Section("Install options");
     Fmt.Table([
-        ("--with-path", "Add appa to PATH without asking - re-runs elevated if it has to"),
+        ("--with-path", "Add Appa to PATH without asking - re-runs elevated if it has to"),
         ("--no-path",   "Install without touching PATH, and without asking"),
         ("--force",     "Overwrite an existing install without confirming"),
     ]);
@@ -452,8 +450,7 @@ static class GatosFlags
         ["-m64", "-ffreestanding", "-nostdlib", "-fno-pic", "-mcmodel=kernel",
          "-mno-red-zone", "-ffunction-sections", "-fdata-sections"];
 
-    public static readonly string[] FpuRestrictions =
-        ["-mno-sse", "-mno-sse2", "-mno-mmx", "-mno-80387"];
+    public static readonly string[] FpuRestrictions = ["-mno-sse", "-mno-sse2", "-mno-mmx", "-mno-80387"];
 
     public static readonly HashSet<string> InterruptPath = new(StringComparer.Ordinal)
     {
