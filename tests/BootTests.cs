@@ -4,20 +4,20 @@ using System.Diagnostics;
 
 /// <summary>
 /// End-to-end boot regression: builds a full GatOS ISO and boots it headless in QEMU, asserting the
-/// kernel reaches its idle loop and every section announced itself. Needs what 'appa setup'
+/// kernel reaches its idle loop and every section announced itself. Needs what 'appa install'
 /// installs, and skips gracefully without it.
 /// </summary>
 [Collection("Boot")]
 public class BootTests(BootFixture fixture)
 {
     /// <summary>
-    /// How long the booted image gets to reach its idle loop. Passed to 'appa build --run', so it
-    /// bounds the QEMU run alone - the cross-compile ahead of it isn't on this clock.
+    /// How long the booted image gets to reach its idle loop. Passed to 'appa run', so it
+    /// covers the QEMU run alone - The cross-compile ahead of it isn't on this clock.
     /// </summary>
     private static readonly TimeSpan BootTimeout = TimeSpan.FromSeconds(35);
 
     /// <summary>
-    /// Backstop for the whole 'appa build --run' process, which cross-compiles the kernel, builds an
+    /// Backstop for the whole 'appa run' process, which cross-compiles the kernel, builds an
     /// ISO with grub-mkrescue and xorriso, and only then boots it.
     /// </summary>
     private static readonly TimeSpan ProcessTimeout = TimeSpan.FromMinutes(10);
@@ -62,7 +62,7 @@ public class BootTests(BootFixture fixture)
 
     /// <summary>
     /// User-realm trace markers. A user 'debug' is a syscall bypassing the TTY for COM3, which appa
-    /// points at artifacts/user-debug.log - checking that file is what proves the userspace
+    /// points at artifacts/user-debug.log. Checking that file is what proves the userspace
     /// _env_dbg bind works, instead of inferring it from console output.
     /// </summary>
     private static readonly string[] UserMarkers =
@@ -107,7 +107,7 @@ public class BootTests(BootFixture fixture)
     {
         if (!ToolchainProbe.HasGatOSToolchain())
         {
-            Assert.Skip("GatOS toolchain/QEMU not installed (run 'appa setup'); skipping boot regression");
+            Assert.Skip("GatOS toolchain/QEMU not installed (run 'appa install'); skipping boot regression");
             return;
         }
 
@@ -124,10 +124,9 @@ public class BootTests(BootFixture fixture)
         AssertMarkers(KernelMarkers, "[DEBUG] ", log, "COM1/stdio", log, userLog);
         AssertMarkers(UserMarkers, "[USER DEBUG] ", userLog, "COM3/user-debug.log", log, userLog);
 
-        // Markers prove the code ran; these prove it computed the right thing.
+        // Markers prove the code ran. These prove it computed the right thing.
         foreach (var expected in ExpectedOutput)
-            Assert.True(log.Contains(expected),
-                $"expected output line not found: '{expected}'{Logs(log, userLog)}");
+            Assert.True(log.Contains(expected), $"expected output line not found: '{expected}'{Logs(log, userLog)}");
     }
 
     /// <summary>
@@ -148,7 +147,7 @@ public class BootTests(BootFixture fixture)
     {
         if (!ToolchainProbe.HasGatOSToolchain())
         {
-            Assert.Skip("GatOS toolchain/QEMU not installed (run 'appa setup'); skipping release boot regression");
+            Assert.Skip("GatOS toolchain/QEMU not installed (run 'appa install'); skipping release boot regression");
             return;
         }
 
@@ -174,8 +173,7 @@ public class BootTests(BootFixture fixture)
             string b = i < r.Count ? r[i] : "<none>";
             if (a != b) diff.Add($"  line {i + 1}: debug '{a}' vs release '{b}'");
         }
-        Assert.Fail($"the release image computed something the debug image did not:\n" +
-                    string.Join("\n", diff.Take(20)));
+        Assert.Fail($"the release image computed something the debug image did not:\n" + string.Join("\n", diff.Take(20)));
     }
 
     /// <summary>
@@ -197,7 +195,7 @@ public class BootTests(BootFixture fixture)
     /// <summary>
     /// Where this line's fixture marker begins, or -1. What follows the prefix is checked as well
     /// as the prefix itself: every marker is 'R:' plus a lowercase name or 'drop ' plus a count, so
-    /// unrelated console text that merely contains the letters - 'ERROR: ...' ends in 'R:'.
+    /// unrelated console text that merely contains the letters. 'ERROR: ...' ends in 'R:'.
     /// </summary>
     private static int MarkerStart(string line)
     {
@@ -221,7 +219,7 @@ public class BootTests(BootFixture fixture)
         string fixturesDir = Path.Combine(AppContext.BaseDirectory, "Fixtures");
         string appaDll = Path.Combine(AppContext.BaseDirectory, "Appa.dll");
 
-        using var work = TempDir.Create("appa-boot-");
+        using var work = Scratch.Create("appa-boot-");
         Directory.CreateDirectory(Path.Combine(work.Path, "src"));
         foreach (var g in Directory.GetFiles(Path.Combine(fixturesDir, fixtureName), "*.g"))
             File.Copy(g, Path.Combine(work.Path, "src", Path.GetFileName(g)));
@@ -236,8 +234,7 @@ public class BootTests(BootFixture fixture)
             """);
 
         // No --stdlib
-        var psi = new ProcessStartInfo("dotnet",
-            $"\"{appaDll}\" build --run --headless --timeout={(int)BootTimeout.TotalSeconds}s")
+        var psi = new ProcessStartInfo("dotnet", $"\"{appaDll}\" run headless timeout={(int)BootTimeout.TotalSeconds}s")
         {
             UseShellExecute = false,
             RedirectStandardOutput = true,
@@ -252,8 +249,7 @@ public class BootTests(BootFixture fixture)
         try { await proc.WaitForExitAsync(cts.Token); }
         catch (OperationCanceledException) { try { proc.Kill(entireProcessTree: true); } catch { } }
 
-        return (await outTask + await errTask,
-                ReadIfPresent(Path.Combine(work.Path, "artifacts", "user-debug.log")));
+        return (await outTask + await errTask, ReadIfPresent(Path.Combine(work.Path, "artifacts", "user-debug.log")));
     }
 
     /// <summary>

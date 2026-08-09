@@ -7,8 +7,8 @@ internal sealed record ScopeBindResult(ScopeTree Tree, ScopeIndex Index);
 
 /// <summary>
 /// Maps a written name to the globally unique name it refers to, from a given scope. Lookup walks
-/// outward - process, then realm, then root - and the innermost match wins, so an inner
-/// declaration shadows an outer one silently.
+/// outward (process, then realm, then root) and the innermost match wins, so an inner declaration
+/// shadows an outer one silently.
 /// </summary>
 internal sealed class ScopeIndex(ScopeTree tree)
 {
@@ -52,8 +52,7 @@ internal sealed class ScopeIndex(ScopeTree tree)
     /// The scope a qualified name was declared in, or root if it is an ordinary global name. Used to
     /// reject a scoped name reached from outside its scope.
     /// </summary>
-    public ScopeId ScopeOf(string qualified) =>
-        _declSc.TryGetValue(qualified, out var s) ? s : ScopeId.Root;
+    public ScopeId ScopeOf(string qualified) => _declSc.TryGetValue(qualified, out var s) ? s : ScopeId.Root;
 }
 
 /// <summary>
@@ -77,8 +76,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
     /// declarations and every type position naming them to the qualified spelling. Two sweeps, because
     /// a declaration may reference a sibling declared later in the same block.
     /// </summary>
-    public ScopeBindResult Bind(List<(string path, Program prog)> programs,
-                                Dictionary<string, HashSet<string>>? visible = null)
+    public ScopeBindResult Bind(List<(string path, Program prog)> programs, Dictionary<string, HashSet<string>>? visible = null)
     {
         var tree = new ScopeTree();
         Mangler.SetScopes(tree);
@@ -204,7 +202,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
 
     /// <summary>
     /// Records a single declaration's name in its scope, and rejects the forms that can't be scoped
-    /// yet. Anything unnamed - a native block, an import - contributes nothing.
+    /// yet. Anything unnamed (a native block, an import) contributes nothing.
     /// </summary>
     private void DeclareItem(ScopeTree tree, ScopeIndex index, ScopeId scope, TopLevel item, string file)
     {
@@ -220,8 +218,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
         };
         if (name == null)
         {
-            RejectStrayShadows(item, file, "it belongs on a class, module, enum, union, native type " +
-                                           "or free function");
+            RejectStrayShadows(item, file, "it belongs on a class, module, enum, union, native type " + "or free function");
             return;
         }
         string qualified = tree.Qualify(scope, name);
@@ -232,14 +229,13 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
     }
 
     /// <summary>
-    /// What a name means in the scope that declares it. A scope holds one meaning per name - a type
-    /// and a function of one name would each be reachable at root, but a scoped declaration takes over
-    /// the whole name, so the two spellings could not both survive being shadowed.
+    /// What a name means in the scope that declares it. A scope holds one meaning per name. A type and
+    /// a function of one name would each be reachable at root, but a scoped declaration takes over the
+    /// whole name, so the two spellings could not both survive being shadowed.
     /// </summary>
     private enum NameKind { Type, Generic, Func, Process, State }
 
-    private readonly record struct Named(string Name, ScopeId Scope, NameKind Kind, bool Private,
-                                         string File, TextSpan Span);
+    private readonly record struct Named(string Name, ScopeId Scope, NameKind Kind, bool Private, string File, TextSpan Span);
 
     // Qualifiers already rejected, per file
     private readonly HashSet<(string File, string Path, string Name)> _badQual = [];
@@ -284,7 +280,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
 
     /// <summary>
     /// Reports a name given two different meanings in one scope. Two functions are overloads and two
-    /// types a plain duplicate, both owned elsewhere; every other pairing is nobody's, and leaves a
+    /// types a plain duplicate, both owned elsewhere. Every other pairing is nobody's, and leaves a
     /// name whose meaning depends on the position it is read in.
     /// </summary>
     private void CheckOneMeaningPerName(ScopeTree tree)
@@ -345,8 +341,15 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
     {
         foreach (var (file, prog) in programs)
             foreach (var item in prog.Items)
+            {
+                if (item is FuncDecl { IsEntry: false } fd && (fd.Modifiers & Modifiers.Private) != 0)
+                {
+                    CheckPrivateShadow(fd, file, atRoot, visible);
+                    continue;
+                }
                 RejectStrayShadows(item, file, "move the declaration inside the realm or process it " +
                                                "belongs to, or remove the annotation");
+            }
 
         foreach (var (file, scope, name, item) in _declared)
         {
@@ -367,7 +370,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
 
     /// <summary>
     /// Where an enclosing scope declares this name, rendered for a diagnostic, or null. Walks out to
-    /// root, then falls back to the file's imports - the two ways a name can already mean something.
+    /// root, then falls back to the file's imports: the two ways a name can already mean something.
     /// </summary>
     private string? OuterDeclaring(ScopeTree tree, ScopeId scope, string name, string file, Dictionary<string, List<RootDecl>> atRoot,
                                     Dictionary<string, HashSet<string>>? visible)
@@ -389,6 +392,49 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
             imported ??= $"'{Path.GetFileNameWithoutExtension(d.File)}'";
         }
         return imported;
+    }
+
+    private void CheckPrivateShadow(FuncDecl fd, string file, Dictionary<string, List<RootDecl>> atRoot,
+                                    Dictionary<string, HashSet<string>>? visible)
+    {
+        bool marked = fd.Annotations.Any(a => a is ShadowsAnnotation);
+        string? owner = ImportedDeclaring(fd.Name, file, atRoot, visible);
+
+        if (owner != null && !marked)
+        {
+            if (!_privShad.Add((file, fd.Name))) return;
+            diag.Warn(Codes.ShadowedFunction, file, fd.Span,
+                $"'{fd.Name}' shadows the '{fd.Name}' declared in '{owner}'",
+                [$"every call to '{fd.Name}' in this file resolves to this one",
+                 $"reach the other through its file: '{owner}.{fd.Name}(...)'",
+                 "write '@shadows' before it if displacing that name is deliberate, or rename this one"]);
+        }
+        else if (owner == null && marked)
+            RejectStrayShadows(fd, file, "nothing this file imports declares that name");
+    }
+
+    // Private functions already reported as shadowing, so a set of overloads says it once.
+    private readonly HashSet<(string File, string Name)> _privShad = [];
+
+    /// <summary>
+    /// The module basename of an imported file declaring this name publicly, or null. Only a file this
+    /// one can actually see counts, since a name it can't reach was never displaced.
+    /// </summary>
+    private static string? ImportedDeclaring(string name, string file,
+                                             Dictionary<string, List<RootDecl>> atRoot,
+                                             Dictionary<string, HashSet<string>>? visible)
+    {
+        if (!atRoot.TryGetValue(name, out var decls)) return null;
+        HashSet<string>? reachable = null;
+        visible?.TryGetValue(file, out reachable);
+        if (reachable == null) return null;
+
+        foreach (var d in decls)
+        {
+            if (d.Private || PathsEqual(d.File, file)) continue;
+            if (reachable.Contains(d.File)) return Path.GetFileNameWithoutExtension(d.File);
+        }
+        return null;
     }
 
     /// <summary>
@@ -455,7 +501,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
             scope = realm;
         }
 
-        // Every segment but the last may still be a scope; the last can only be the name
+        // Every segment but the last may still be a scope. The last can only be the name
         int i = 0;
         while (i < sn.Path.Length - 1 && tree.Child(scope, sn.Path[i]) is { } child)
         {
@@ -544,8 +590,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
 
     private static string Spell(List<string> path) => path.Count == 0 ? "::" : string.Join('.', path);
 
-    private static string Where(List<string> path) =>
-        path.Count == 0 ? "the top level" : $"'{Spell(path)}'";
+    private static string Where(List<string> path) => path.Count == 0 ? "the top level" : $"'{Spell(path)}'";
 
     /// <summary>
     /// Builds the name-to-qualified-type map visible from a scope. Reuses the Monomorphizer's
@@ -678,7 +723,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
 
     /// <summary>
     /// The declaration's internal name after its base is qualified. A non-generic declaration is just
-    /// its base; a generic one recomposes through the same function every other pass uses to spell an
+    /// its base. A generic one recomposes through the same function every other pass uses to spell an
     /// instantiation, so the template and its stamps stay aligned cleanly.
     /// </summary>
     private static string Requalify(string name, string baseName, string qualBase, string[] generics)
@@ -687,8 +732,7 @@ internal sealed class ScopeBinder(DiagnosticBag diag)
         return name == baseName ? qualBase : Mangler.GenericInstance(qualBase, generics);
     }
 
-    private TopLevel RewriteProcess(ProcessDecl pd, ScopeTree tree, ScopeIndex index,
-                                    ScopeId realmScope, string file)
+    private TopLevel RewriteProcess(ProcessDecl pd, ScopeTree tree, ScopeIndex index, ScopeId realmScope, string file)
     {
         if (_duplicates.Contains(pd)) return pd with { Items = [], Threads = [] };
 

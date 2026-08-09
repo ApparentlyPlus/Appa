@@ -8,7 +8,7 @@ public class BuildDeterminismTests
     /// <summary>
     /// Broad on purpose: array and function-pointer types and unions (which the emitter orders
     /// through a dictionary), several generic templates stamped over several arguments, overload
-    /// sets, operators, process state, and containers - the passes with the most name-keyed
+    /// sets, operators, process state, and containers, the passes with the most name-keyed
     /// bookkeeping between them.
     /// </summary>
     private static Dictionary<string, string> Files() => new()
@@ -115,8 +115,8 @@ public class BuildDeterminismTests
         var gata = HostedRun.FindGataCheckout();
         if (gata == null) { Assert.Skip("no Gata checkout"); return; }
 
-        using var one = TempDir.Create("appa-det-a-");
-        using var two = TempDir.Create("appa-det-b-");
+        using var one = Scratch.Create("appa-det-a-");
+        using var two = Scratch.Create("appa-det-b-");
         BuildInto(one.Path, gata);
         BuildInto(two.Path, gata);
 

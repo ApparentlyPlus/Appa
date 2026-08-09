@@ -6,6 +6,10 @@ internal static class Cli
 {
     #region Utilities
 
+    internal const string TranspileDir = "transpilation";
+
+    internal static readonly string[] GeneratedDirs = [TranspileDir, "build", "artifacts"];
+
     internal static (Manifest? manifest, string envPath, string entryPath, string projectRoot, string stdlibDir) ResolveInputs(
         string? manifestArg, string? envOverride, string? entryOverride, string? stdlibOverride,
         bool loose, string manifestHint, string looseHint)
@@ -16,11 +20,9 @@ internal static class Cli
             try
             {
                 if (manifestArg != null && !Directory.Exists(manifestArg) && !File.Exists(manifestArg))
-                    Cli.Fail($"'{manifestArg}' does not exist",
-                        "the argument is a project directory, or the path to its .gconf");
+                    Cli.Fail($"'{manifestArg}' does not exist", "the argument is a project directory, or the path to its .gconf");
 
-                string? manifestPath =
-                    manifestArg == null ? ManifestReader.Discover(Directory.GetCurrentDirectory())
+                string? manifestPath = manifestArg == null ? ManifestReader.Discover(Directory.GetCurrentDirectory())
                     : Directory.Exists(manifestArg) ? ManifestReader.Discover(manifestArg)
                     : manifestArg;
                 if (manifestPath != null) manifest = ManifestReader.Load(manifestPath);
@@ -33,8 +35,7 @@ internal static class Cli
             Log.Warn($"project argument '{manifestArg}' is ignored with {looseHint} (loose-file mode discovers nothing from a project)");
 
         var unreadableEnvs = new List<string>();
-        string? envPath = envOverride
-            ?? (manifest != null ? Pipeline.DiscoverEnv(manifest.Dir, unreadableEnvs) : null);
+        string? envPath = envOverride ?? (manifest != null ? Pipeline.DiscoverEnv(manifest.Dir, unreadableEnvs) : null);
         string? entryPath = entryOverride ?? (manifest != null ? Pipeline.DiscoverEntry(manifest.Dir) : null);
         if (envPath == null)
             Fail("no environment found - mark one project file @environment, or pass --env",
@@ -43,13 +44,13 @@ internal static class Cli
                      : null);
         if (entryPath == null) Fail("no entry point - expected src/main.g, or pass --entry");
 
-        string projectRoot = manifest?.Dir ?? Path.GetDirectoryName(Path.GetFullPath(entryPath))!;
+        string root = manifest?.Dir ?? Path.GetDirectoryName(Path.GetFullPath(entryPath))!;
         string? stdlibDir = stdlibOverride ?? Pipeline.FindLibgata();
-        if (stdlibDir == null) Fail("cannot find libgata - run 'appa setup' or pass --stdlib <dir>");
+        if (stdlibDir == null) Fail("cannot find libgata - run 'appa install' or pass --stdlib <dir>");
         foreach (var p in new[] { envPath, entryPath })
             if (!File.Exists(p)) Fail($"file not found: {p}");
 
-        return (manifest, envPath, entryPath, projectRoot, stdlibDir);
+        return (manifest, envPath, entryPath, root, stdlibDir);
     }
 
     [DoesNotReturn]
@@ -66,7 +67,7 @@ internal static class Cli
         if (envOverride != null)
             Fail("--env and --entry need '--pure-transpile' to build without a .gconf",
                 $"use '{manifestHint}' to emit C from loose files, or run this in a project directory");
-        Fail("no <project>.gconf found - run 'appa init', or use " + manifestHint);
+        Fail("no <project>.gconf found - run 'appa new <name>', or use " + manifestHint);
     }
 
     internal static void WriteOutputs(IReadOnlyList<OutputFile> files, string dir)
@@ -104,12 +105,15 @@ internal static class Cli
         var m = System.Text.RegularExpressions.Regex.Match(val, @"^(\d+)([smh])$");
         if (m.Success && int.TryParse(m.Groups[1].Value, out int n))
             return m.Groups[2].Value switch { "m" => n * 60, "h" => n * 3600, _ => n };
-        Fail($"invalid --timeout value '{val}'; expected a duration like 30s, 5m, or 1h");
+        Fail($"invalid timeout value '{val}'; expected a duration like 30s, 5m, or 1h");
         return 0;
     }
 
     [DoesNotReturn]
     internal static void Fail(string message, string? hint = null) { Log.Error(message, hint); Environment.Exit(1); }
+
+    [DoesNotReturn]
+    internal static T Fail<T>(string message, string? hint = null) { Fail(message, hint); return default!; }
 
     #endregion
 }

@@ -4,8 +4,8 @@ using Appa;
 
 /// <summary>
 /// The operator-consistency rules: '!=' derives from '==' by negation when only one is declared, so
-/// a class never gets identity for one spelling and value comparison for the other; and every
-/// comparison operator returns bool, defaulted when omitted.
+/// a class never gets identity for one spelling and value comparison for the other. Every
+/// comparison operator also returns bool, defaulted when omitted.
 /// </summary>
 public class OperatorConsistencyTests
 {
@@ -358,6 +358,73 @@ public class OperatorConsistencyTests
                 int v;
                 static operator Box func +(Box other) { return self; }
             }
+            """);
+    }
+
+    #endregion
+
+    #region The arithmetic family is whole
+
+    [Theory]
+    [InlineData("+")]
+    [InlineData("-")]
+    [InlineData("*")]
+    [InlineData("/")]
+    [InlineData("%")]
+    public void EveryArithmeticOperatorOverloads(string op)
+    {
+        AssertClean($$"""
+            class Fixed {
+                public int raw;
+                public operator Fixed func {{op}}(Fixed other) { return self; }
+            }
+            realm kernel { entry func Main() {
+                let Fixed a = new Fixed();
+                let Fixed b = a {{op}} a;
+                let Fixed c = b;
+            } }
+            """);
+    }
+
+    [Fact]
+    public void ModCompoundAssignmentComposes()
+    {
+        var (diag, module) = SingleFileCompile.Check("""
+            class Fixed {
+                public int raw;
+                public operator Fixed func %(Fixed other) { return self; }
+            }
+            realm kernel { entry func Main() {
+                let Fixed a = new Fixed();
+                a %= a;
+            } }
+            """);
+        Assert.False(diag.HasErrors);
+        var op = Assert.Single(module!.Classes.Single(c => c.Name == "Fixed").Operators);
+        Assert.Equal("%", op.Op);
+    }
+
+    [Fact]
+    public void ModHasItsOwnMangledSuffix()
+    {
+        Assert.Equal("mod", Mangler.OpSuffix("%"));
+        Assert.NotEqual(Mangler.OpSuffix("%"), Mangler.OpSuffix("as"));
+    }
+
+    [Fact]
+    public void ModAndConversionDoNotCollide()
+    {
+        AssertClean("""
+            class Fixed {
+                public int raw;
+                public operator Fixed func %(Fixed other) { return self; }
+                public operator Fixed func as(int n) { return new Fixed(); }
+            }
+            realm kernel { entry func Main() {
+                let Fixed a = new Fixed();
+                let Fixed b = a % a;
+                let Fixed c = 3 as Fixed;
+            } }
             """);
     }
 

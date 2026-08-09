@@ -29,22 +29,19 @@ public class HardeningTests
     [Fact]
     public void EntryParamsRejected()
     {
-        AssertError(Codes.BadEntrySignature,
-            "realm kernel { entry func Main(int x) { } }");
+        AssertError(Codes.BadEntrySignature, "realm kernel { entry func Main(int x) { } }");
     }
 
     [Fact]
     public void EntryReturnRejected()
     {
-        AssertError(Codes.BadEntrySignature,
-            "realm kernel { entry int func Main() { return 1; } }");
+        AssertError(Codes.BadEntrySignature, "realm kernel { entry int func Main() { return 1; } }");
     }
 
     [Fact]
     public void EntryThrowsRejected()
     {
-        AssertError(Codes.BadEntrySignature,
-            "realm kernel { entry throws func Main() { } }");
+        AssertError(Codes.BadEntrySignature, "realm kernel { entry throws func Main() { } }");
     }
 
     [Fact]
@@ -201,8 +198,7 @@ public class HardeningTests
     [Fact]
     public void ModuleFieldCode()
     {
-        AssertError(Codes.ModuleField,
-            "module M { int x; } realm kernel { entry func Main() { } }");
+        AssertError(Codes.ModuleField, "module M { int x; } realm kernel { entry func Main() { } }");
     }
 
     [Theory]
@@ -259,8 +255,7 @@ public class HardeningTests
     [Fact]
     public void ConcatNeedsOperator()
     {
-        AssertError(Codes.MissingIntrinsic,
-            """realm kernel { entry func Main() { let s = "a" + "b"; } }""");
+        AssertError(Codes.MissingIntrinsic, """realm kernel { entry func Main() { let s = "a" + "b"; } }""");
     }
 
     #endregion
@@ -283,6 +278,42 @@ public class HardeningTests
             {{body}}    }
             }
             """);
+    }
+
+    #endregion
+
+    #region The compiler's own names
+
+    [Theory]
+    [InlineData("_e0")]
+    [InlineData("_if1")]
+    [InlineData("_a2")]
+    [InlineData("_has_error")]
+    [InlineData("_o")]
+    [InlineData("_res_v")]
+    [InlineData("_sw0")]
+    [InlineData("_catch_0")]
+    [InlineData("_unused")]
+    [InlineData("_")]
+    public void SingleUnderscoreNamesAreTheAuthors(string name)
+    {
+        AssertClean($$"""
+            void func Sink(int v) { }
+            realm kernel { entry func Main() { let int {{name}} = 1; Sink({{name}}); } }
+            """);
+    }
+
+    [Theory]
+    [InlineData("realm kernel { entry func Main() { let int __g0 = 1; } }")]
+    [InlineData("realm kernel { entry func Main() { let int __anything = 1; } }")]
+    [InlineData("void func H(int __p) { } realm kernel { entry func Main() { H(1); } }")]
+    [InlineData("realm kernel { entry func Main() { for __i in [1, 2] { } } }")]
+    public void DoubleUnderscoreNamesAreReserved(string src)
+    {
+        var (diag, _) = SingleFileCompile.Check(src);
+        Assert.Contains(diag.All, d => d.Severity == Severity.Error
+                                       && d.Code == Codes.DuplicateName
+                                       && d.Message.Contains("cannot begin with '__'", StringComparison.Ordinal));
     }
 
     #endregion

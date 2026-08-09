@@ -15,18 +15,14 @@ public class MultiFileTests
     /// <summary>
     /// The result of running the front end over a written-out project.
     /// </summary>
-    private sealed record BuildResult(
-        DiagnosticBag? Diag,
-        IrModule? Module,
-        IReadOnlyList<OutputFile>? Files,
-        string? Crash);
+    private sealed record BuildResult(DiagnosticBag? Diag, IrModule? Module, IReadOnlyList<OutputFile>? Files, string? Crash);
 
     /// <summary>
     /// Writes a case's files into the given directory and runs the same front-end sequence
     /// Program.RunFrontEnd does, minus the toolchain. The caller owns the directory, so it can go
     /// on to compile what was emitted and still get cleanup from a single 'using'.
     /// </summary>
-    private static BuildResult Build(MultiFileCase c, TempDir dir)
+    private static BuildResult Build(MultiFileCase c, Scratch dir)
     {
         var work = dir.Path;
         try
@@ -62,16 +58,14 @@ public class MultiFileTests
         catch (Exception ex)
         {
             var frame = (ex.StackTrace ?? "").Split('\n').FirstOrDefault()?.Trim() ?? "<no stack>";
-            return new BuildResult(null, null, null,
-                $"{ex.GetType().Name}: {ex.Message.Replace('\n', ' ')} @ {frame}");
+            return new BuildResult(null, null, null, $"{ex.GetType().Name}: {ex.Message.Replace('\n', ' ')} @ {frame}");
         }
     }
 
     /// <summary>
     /// Renders a case's files for a failure message.
     /// </summary>
-    private static string Describe(MultiFileCase c) =>
-        string.Join("\n", c.Files.Select(f => $"--- {f.Path} ---\n{f.Content}"));
+    private static string Describe(MultiFileCase c) => string.Join("\n", c.Files.Select(f => $"--- {f.Path} ---\n{f.Content}"));
 
     /// <summary>
     /// Locates a usable host C compiler, or null.
@@ -119,7 +113,7 @@ public class MultiFileTests
         var fails = new Failures();
         foreach (var c in MultiFileCorpus.All)
         {
-            using var work = TempDir.Create("appa-multifile-");
+            using var work = Scratch.Create("appa-multifile-");
             var r = Build(c, work);
             if (r.Crash != null) fails.Add($"[{c.Name}] {r.Crash}\n{Describe(c)}");
         }
@@ -134,7 +128,7 @@ public class MultiFileTests
         {
             if (c.Expect == Expect.Any) continue;
 
-            using var work = TempDir.Create("appa-multifile-");
+            using var work = Scratch.Create("appa-multifile-");
             var r = Build(c, work);
             if (r.Crash != null) continue; // owned by NoProjectCrashesCompiler
 
@@ -162,7 +156,7 @@ public class MultiFileTests
         var fails = new Failures();
         foreach (var c in MultiFileCorpus.All)
         {
-            using var work = TempDir.Create("appa-multifile-");
+            using var work = Scratch.Create("appa-multifile-");
             var r = Build(c, work);
             if (r.Crash != null) continue;
 
@@ -201,7 +195,7 @@ public class MultiFileTests
 
         foreach (var c in MultiFileCorpus.All)
         {
-            using var work = TempDir.Create("appa-multifile-");
+            using var work = Scratch.Create("appa-multifile-");
             var r = Build(c, work);
             if (r.Crash != null || r.Files == null) continue;
 
@@ -209,8 +203,7 @@ public class MultiFileTests
             Directory.CreateDirectory(outDir);
             foreach (var f in r.Files) File.WriteAllText(Path.Combine(outDir, f.Name), f.Content);
 
-            var units = r.Files.Where(f => f.Name.EndsWith(".c", StringComparison.Ordinal))
-                               .Select(f => f.Name).ToList();
+            var units = r.Files.Where(f => f.Name.EndsWith(".c", StringComparison.Ordinal)).Select(f => f.Name).ToList();
             if (units.Count == 0) continue;
 
             bool hasMain = r.Files.Any(f => f.Content.Contains("int main(void)", StringComparison.Ordinal));
@@ -225,8 +218,7 @@ public class MultiFileTests
             linked++;
             if (p.ExitCode == 0) continue;
 
-            var first = err.Split('\n').FirstOrDefault(l =>
-                            l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? err;
+            var first = err.Split('\n').FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? err;
             fails.Add($"[{c.Name}] {cc} failed on {string.Join(" + ", units)}: {first.Trim()}\n{Describe(c)}");
         }
 
@@ -286,10 +278,9 @@ public class MultiFileTests
             files.Add(("src/main.g", $"{mainImports}\nrealm userspace {{ entry func Main() {{ {mainBody} }} }}\n"));
 
             var shape = acyclic ? "acyclic" : "cyclic";
-            var c = new MultiFileCase($"graph/{shape}/seed{seed}", [.. files],
-                                      acyclic ? Expect.Accepted : Expect.Any);
+            var c = new MultiFileCase($"graph/{shape}/seed{seed}", [.. files], acyclic ? Expect.Accepted : Expect.Any);
 
-            using var work = TempDir.Create("appa-multifile-");
+            using var work = Scratch.Create("appa-multifile-");
             var r = Build(c, work);
 
             if (r.Crash != null) { fails.Add($"[{c.Name}] {r.Crash}\n{Describe(c)}"); continue; }
@@ -320,13 +311,12 @@ public class MultiFileTests
         var files = shape.Split('-')[0] switch
         {
             "imported" => (("src/lib.g", widget), ("src/main.g", $"import \"src/lib.g\";\n{realm}\n")),
-            "own" => (("src/lib.g", "int func Unused() { return 1; }"),
-                      ("src/main.g", $"{widget}\n{realm}\n")),
+            "own" => (("src/lib.g", "int func Unused() { return 1; }"), ("src/main.g", $"{widget}\n{realm}\n")),
             _ => (("src/lib.g", widget), ("src/main.g", $"{realm}\n")),
         };
 
         var c = new MultiFileCase($"shadow/{shape}", [files.Item1, files.Item2], Expect.Any);
-        using var work = TempDir.Create("appa-multifile-");
+        using var work = Scratch.Create("appa-multifile-");
         var r = Build(c, work);
 
         Assert.Null(r.Crash);
@@ -348,7 +338,7 @@ public class MultiFileTests
                            $"realm userspace {{ {mark}int func Helper() {{ return 2; }} entry func Main() {{ }} }}\n"),
         ], Expect.Any);
 
-        using var work = TempDir.Create("appa-multifile-");
+        using var work = Scratch.Create("appa-multifile-");
         var r = Build(c, work);
 
         Assert.Null(r.Crash);
@@ -365,10 +355,99 @@ public class MultiFileTests
                            "realm userspace { int func Solo() { return 2; } entry func Main() { } }\n"),
         ], Expect.Any);
 
-        using var work = TempDir.Create("appa-multifile-");
+        using var work = Scratch.Create("appa-multifile-");
         var r = Build(c, work);
 
         Assert.Null(r.Crash);
         Assert.DoesNotContain(r.Diag!.All, d => d.Code == Codes.UnmarkedShadow);
     }
+
+    #region A file-local function displacing an imported one
+
+    /// <summary>
+    /// Runs a two-file project and hands back its diagnostics.
+    /// </summary>
+    private static IReadOnlyList<Diagnostic> Diagnose(string lib, string main)
+    {
+        var c = new MultiFileCase("shadow/private", [("src/lib.g", lib), ("src/main.g", main),], Expect.Any);
+
+        using var work = Scratch.Create("appa-multifile-");
+        var r = Build(c, work);
+        Assert.Null(r.Crash);
+        return r.Diag!.All;
+    }
+
+    [Fact]
+    public void PrivateShadowingAnImportIsReported()
+    {
+        var d = Assert.Single(Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\nprivate int func Clamp(int v) { return v + 1; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1); } }\n"),
+            x => x.Code == Codes.ShadowedFunction);
+
+        Assert.Equal(Severity.Warning, d.Severity);
+        Assert.Contains("'Clamp' shadows the 'Clamp' declared in 'lib'", d.Message);
+        Assert.Contains(d.Hints, h => h.Contains("lib.Clamp(...)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ReportedAtTheDeclaration()
+    {
+        var all = Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\nprivate int func Clamp(int v) { return v + 1; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1) + Clamp(2) + Clamp(3); } }\n");
+
+        var d = Assert.Single(all, x => x.Code == Codes.ShadowedFunction);
+        Assert.EndsWith("main.g", d.Loc.File, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OverloadsReportOnce()
+    {
+        var all = Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\n" +
+            "private int func Clamp(int v) { return v; }\n" +
+            "private int func Clamp(int v, int w) { return v + w; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1); } }\n");
+
+        Assert.Single(all, d => d.Code == Codes.ShadowedFunction);
+    }
+
+    [Fact]
+    public void ShadowsAnnotationSettlesIt()
+    {
+        var all = Diagnose(
+            "int func Clamp(int v) { return v; }",
+            "import \"src/lib.g\";\n@shadows\nprivate int func Clamp(int v) { return v + 1; }\n" +
+            "realm userspace { entry func Main() { let int a = Clamp(1); let int b = lib.Clamp(2); } }\n");
+
+        Assert.DoesNotContain(all, d => d.Code == Codes.ShadowedFunction);
+        Assert.DoesNotContain(all, d => d.Severity == Severity.Error);
+    }
+
+    [Fact]
+    public void ShadowsAnnotationDisplacingNothingRejected()
+    {
+        var all = Diagnose(
+            "int func Other() { return 1; }",
+            "import \"src/lib.g\";\n@shadows\nprivate int func Solo(int v) { return v; }\n" +
+            "realm userspace { entry func Main() { let int a = Solo(1); } }\n");
+
+        Assert.Contains(all, d => d.Code == Codes.UnmarkedShadow && d.Severity == Severity.Error);
+    }
+
+    [Theory]
+    [InlineData("import \"src/lib.g\";\nprivate int func Solo(int v) { return v; }\n", false)]
+    [InlineData("private int func Clamp(int v) { return v; }\n", false)]
+    public void NoWarningWithoutADisplacement(string prelude, bool expected)
+    {
+        var all = Diagnose("int func Clamp(int v) { return v; }", prelude + "realm userspace { entry func Main() { } }\n");
+
+        Assert.Equal(expected, all.Any(d => d.Code == Codes.ShadowedFunction));
+    }
+
+    #endregion
 }
