@@ -5,7 +5,7 @@ using System.Diagnostics;
 /// <summary>
 /// One invariant, swept: a program the compiler accepts must emit C that compiles. Every readable
 /// C name joins its parts with '_', which is also legal inside each part, so names that split
-/// differently can spell one symbol - 'class A_B { M }' and 'class A { B_M }' are both 'gata_A_B_M'.
+/// differently can spell one symbol. 'class A_B { M }' and 'class A { B_M }' are both 'gata_A_B_M'.
 /// The names here are chosen to make that happen, so each program is either rejected or compiles.
 /// </summary>
 public class ManglingCollisionTests
@@ -72,9 +72,7 @@ public class ManglingCollisionTests
             $"enum {x} {{ {y} }} int func {x}_{y}() {{ return 1; }} " +
             "realm kernel { entry func Main() { } }");
 
-        yield return ("enum/enum",
-            $"enum {x} {{ {y} }} enum {x}_{y} {{ {x} }} " +
-            "realm kernel { entry func Main() { } }");
+        yield return ("enum/enum", $"enum {x} {{ {y} }} enum {x}_{y} {{ {x} }} " + "realm kernel { entry func Main() { } }");
 
         yield return ("type/type",
             $"class {x}_{y} {{ public int n; }} class {x} {{ public int n; }} " +
@@ -133,7 +131,7 @@ public class ManglingCollisionTests
     /// <summary>
     /// The names the compiler emits without the program declaring them: the launcher, the entry
     /// symbol, thread entries, synthesised function-pointer typedefs, and the dense tokens. A
-    /// declaration that spells one of these either has to be rejected or has to survive - and
+    /// declaration that spells one of these either has to be rejected or has to survive, and
     /// several used to link silently, calling a body nobody actually wrote.
     /// </summary>
     [Theory]
@@ -177,6 +175,54 @@ public class ManglingCollisionTests
             p.WaitForExit();
             Assert.True(p.ExitCode == 0, $"{tu.Name} did not compile:\n{err}");
         }
+    }
+
+    [Theory]
+    [InlineData("class K { public int inline; } realm kernel { " +
+                "entry func Main() { let K k = new K(); k.inline = 1; let int n = k.inline; } }")]
+    [InlineData("class K { public int register; public int volatile; public int const; } realm kernel { " +
+                "entry func Main() { let K k = new K(); k.register = 1; k.volatile = k.register; " +
+                "k.const = k.volatile; } }")]
+    [InlineData("union U { Empty, Wrapped(int extern) } realm kernel { entry func Main() { " +
+                "let U u = U.Wrapped(3); let int n = 0; " +
+                "match (u) { case Empty { } case Wrapped(extern) { n = extern; } } } }")]
+    [InlineData("union U { restrict, typedef(int goto) } realm kernel { entry func Main() { " +
+                "let U a = U.typedef(1); let U b = U.restrict(); let bool same = a == b; } }")]
+    [InlineData("class K { public int stdout; public int errno; } realm kernel { " +
+                "entry func Main() { let K k = new K(); k.stdout = 1; k.errno = k.stdout; } }")]
+    [InlineData("class K { public int inline; func _init() { self.inline = 7; } } realm kernel { " +
+                "entry func Main() { let K k = new K(); let int n = k.inline; } }")]
+    public void CReservedIdentifiersSurvive(string body)
+    {
+        var cc = FindCompiler();
+        if (cc == null) { Assert.Skip("no host C compiler found"); return; }
+
+        var (diag, module) = SingleFileCompile.Check(StubEnvironment + body);
+        Assert.False(diag.HasErrors, "expected acceptance, got: " +
+            string.Join("; ", diag.All.Where(d => d.Severity == Severity.Error).Select(d => $"{d.Code} {d.Message}")));
+
+        var files = Layout.Compose(new Emitter(module!, diag).Build(), module!.Symbols);
+        using var work = Scratch.Create("appa-creserved-");
+        foreach (var f in files) File.WriteAllText(Path.Combine(work.Path, f.Name), f.Content);
+        foreach (var tu in files.Where(f => f.Name.EndsWith(".c", StringComparison.Ordinal)))
+        {
+            var psi = new ProcessStartInfo(cc,
+                $"-c -std=c11 -I. -o {(OperatingSystem.IsWindows() ? "NUL" : "/dev/null")} {tu.Name}")
+            { WorkingDirectory = work.Path, RedirectStandardError = true, UseShellExecute = false };
+            using var p = Process.Start(psi)!;
+            string err = p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            Assert.True(p.ExitCode == 0, $"{tu.Name} did not compile:\n{err}");
+        }
+    }
+
+    [Theory]
+    [InlineData("@extern void func inline(); realm kernel { entry func Main() { } }")]
+    [InlineData("@extern int func stdout(int n); realm kernel { entry func Main() { let int q = stdout(1); } }")]
+    public void CReservedExternNamesRejected(string body)
+    {
+        var (diag, _) = SingleFileCompile.Check(StubEnvironment + body);
+        Assert.Contains(diag.All, d => d.Severity == Severity.Error && d.Code == Codes.CReservedCName);
     }
 
     [Fact]
