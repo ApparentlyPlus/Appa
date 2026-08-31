@@ -18,7 +18,7 @@ internal sealed record MultiFileCase(
 /// <summary>
 /// Multi-file torture suite - everything else compiles a single file, so I needed this to test import
 /// resolution, per-file visibility, cross-file collisions, split realms and private-name mangling
-/// untested - none of it reachable without files on disk.
+/// untested, none of it reachable without files on disk.
 /// </summary>
 internal static class MultiFileCorpus
 {
@@ -36,6 +36,8 @@ internal static class MultiFileCorpus
         #include <stdbool.h>
         #include <stdlib.h>
         #include "shared.h"
+        int gata_argc = 0;
+        char** gata_argv = 0;
         void* _env_proc_create(const char* name) { (void)name; return 0; }
         void _env_proc_hide(void* proc) { (void)proc; }
         void _env_thread_spawn(void* proc, const char* name, void (*entry)(void*), int is_user) {
@@ -137,8 +139,7 @@ internal static class MultiFileCorpus
     /// <summary>
     /// Builds src/main.g with the given imports and body.
     /// </summary>
-    private static string Main(string imports, string body) =>
-        imports + "\n" + string.Format(MainShell, body) + "\n";
+    private static string Main(string imports, string body) => imports + "\n" + string.Format(MainShell, body) + "\n";
 
     /// <summary>
     /// Builds src/main.g for a GatOS case: the given declarations go into this file's half of the
@@ -376,10 +377,7 @@ internal static class MultiFileCorpus
             F("src/main.g", Main("import NoSuchModule;", "")),
         ], Expect.Rejected, Codes.File);
 
-        yield return new("import/self",
-        [
-            F("src/main.g", Main("import \"src/main.g\";", "")),
-        ], Expect.Any);
+        yield return new("import/self", [F("src/main.g", Main("import \"src/main.g\";", "")),], Expect.Any);
 
         yield return new("import/cycle-two",
         [
@@ -411,15 +409,9 @@ internal static class MultiFileCorpus
                                  "let int v = Left() + Right();")),
         ], Expect.Accepted);
 
-        yield return new("import/parent-escape",
-        [
-            F("src/main.g", Main("import \"../outside.g\";", "")),
-        ], Expect.Rejected);
+        yield return new("import/parent-escape", [F("src/main.g", Main("import \"../outside.g\";", "")),], Expect.Rejected);
 
-        yield return new("import/directory-not-file",
-        [
-            F("src/main.g", Main("import \"src\";", "")),
-        ], Expect.Rejected);
+        yield return new("import/directory-not-file", [F("src/main.g", Main("import \"src\";", "")),], Expect.Rejected);
 
         #endregion
 

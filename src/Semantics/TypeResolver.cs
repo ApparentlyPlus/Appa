@@ -19,13 +19,11 @@ internal sealed class TypeResolver(
 
     private bool ClassInScope(string name)
     {
-        return sym.ClassModule(name) is { } m && _scope.Contains(m);
+        string? mod = sym.ClassModule(name);
+        return mod != null && _scope.Contains(mod);
     }
 
-    private bool FuncInScope(Symbol? f)
-    {
-        return f != null && _scope.Contains(f.Module);
-    }
+    private bool FuncInScope(Symbol? f) => f != null && _scope.Contains(f.Module);
 
     private Symbol? LookupFreeFuncVisible(string name)
     {
@@ -90,10 +88,7 @@ internal sealed class TypeResolver(
     private readonly HashSet<IrArrayType> _arrSeen = new(ReferenceEqualityComparer.Instance);
     private int _seq;
 
-    private string Tmp(string prefix)
-    {
-        return $"{prefix}{_seq++}";
-    }
+    private string Tmp(string prefix) => $"{prefix}{_seq++}";
 
     private IrArrayType Arr(IrType elem, int size)
     {
@@ -102,7 +97,7 @@ internal sealed class TypeResolver(
         return a;
     }
 
-    // Every distinct function-pointer signature this module uses; the emitter stamps one typedef
+    // Every distinct function-pointer signature this module uses. The emitter stamps one typedef
     // per signature. Interning is process-wide, so we keep the seen set per-module: a signature an
     // earlier build already canonicalised still has to be stamped into this one.
     private readonly List<IrFuncPtrType> _fnPtrs = [];
@@ -119,7 +114,7 @@ internal sealed class TypeResolver(
     // own private generic under the same name without clobbering one another)
     private readonly Dictionary<string, List<(FuncDecl Decl, string File, Realm Realm, bool IsPrivate)>> _fnTmpls = [];
 
-    // Generic method templates on classes/modules, keyed by owner+name; mirrors _fnTmpls.
+    // Generic method templates on classes/modules, keyed by owner+name. Mirrors _fnTmpls.
     private readonly Dictionary<MemberKey, (MethodDecl Decl, string File, Realm Realm)> _mthTmpls = [];
 
     // Generic type instantiations we needed here but couldn't find yet because they only became
@@ -127,13 +122,13 @@ internal sealed class TypeResolver(
     private readonly List<GenericSeed> _pendInst = [];
 
     /// <summary>
-    /// Instantiations discovered too late for the pass that creates generic types. Empty unless we see
-    /// a program that doesn't name a generic type over a generic function's own type parameter.
+    /// Instantiations discovered too late for the pass that creates generic types. Empty unless we see a
+    /// program that doesn't name a generic type over a generic function's own type parameter.
     /// </summary>
     public IReadOnlyList<GenericSeed> PendingInstantiations => _pendInst;
 
     // How deeply a type argument may nest before an instantiation stops being created on demand.
-    // Hand-written code nests two or three deep; more than this is the signature of a family that
+    // Hand-written code nests two or three deep. More than this is the signature of a family that
     // generates a new level every time the previous one is created.
     private const int MaxSeedDepth = 6;
 
@@ -170,15 +165,9 @@ internal sealed class TypeResolver(
     private readonly HashSet<(string File, string Name)> _usedFn = [];
     private readonly HashSet<MemberKey> _usedMth = [];
 
-    private bool IsOpaqueStruct(string cls)
-    {
-        return nativeStructs.Contains(cls);
-    }
+    private bool IsOpaqueStruct(string cls) => nativeStructs.Contains(cls);
 
-    private bool HasOpaqueFields(string cls)
-    {
-        return nativeStructs.Contains(cls) || opaqueFieldClasses.Contains(cls);
-    }
+    private bool HasOpaqueFields(string cls) => nativeStructs.Contains(cls) || opaqueFieldClasses.Contains(cls);
 
     /// <summary>
     /// Validates that a type spec refers to real, in-scope types, node by node. Each node carries its
@@ -197,8 +186,7 @@ internal sealed class TypeResolver(
                 return;
             case ArraySpec a:
                 if (!(TryParseIntLit(a.SizeText, out var n, out _, out _) && n > 0))
-                    diag.Error(Codes.UndefinedType, ctx.File, Sp(a, span),
-                        $"invalid fixed-array size in '{a.ToSpecString()}'");
+                    diag.Error(Codes.UndefinedType, ctx.File, Sp(a, span), $"invalid fixed-array size in '{a.ToSpecString()}'");
                 else
                     CheckType(a.Elem, ctx, Sp(a.Elem, span));
                 return;
@@ -286,10 +274,7 @@ internal sealed class TypeResolver(
         }
     }
 
-    private static TextSpan Sp(TypeSpec t, TextSpan fallback)
-    {
-        return t.Span.IsNone ? fallback : t.Span;
-    }
+    private static TextSpan Sp(TypeSpec t, TextSpan fallback) => t.Span.IsNone ? fallback : t.Span;
 
     private void CheckParams(Param[] ps, ResolveCtx ctx)
     {
@@ -351,6 +336,10 @@ internal sealed class TypeResolver(
             : new IrInstanceCall(recv, cn, ret, args);
     }
 
+    /// <summary>
+    /// Picks our best-matching overload for the given args, or emits an error
+    /// diagnostic when no overload matches or multiple overloads tie.
+    /// </summary>
     private Symbol? ChooseOverload(IReadOnlyList<Symbol> cands, Symbol? primary,
                            List<IrExpr> args, string display, ResolveCtx ctx, TextSpan span)
     {
@@ -359,23 +348,33 @@ internal sealed class TypeResolver(
             if (primary != null) CheckArgCount(primary.Sig, args.Count, display, ctx, span);
             return primary;
         }
-        Symbol? best = null; int bestCost = int.MaxValue; bool tie = false;
+        // cheapest conversion wins. Two different overloads at the same cost is ambiguous
+        Symbol? best = null;
+        int bestCost = int.MaxValue;
+        bool tie = false;
         foreach (var c in cands)
         {
             int? cost = MatchCost(c.Sig!, args);
             if (cost == null) continue;
-            if (best == null || cost < bestCost) { bestCost = cost.Value; best = c; tie = false; }
-            else if (cost == bestCost && c.CName != best.CName) tie = true;
+
+            if (best == null || cost < bestCost)
+            {
+                bestCost = cost.Value;
+                best = c;
+                tie = false;
+            }
+            else if (cost == bestCost && c.CName != best.CName)
+            {
+                tie = true;
+            }
         }
         if (best == null)
         {
-            diag.Error(Codes.NoMatchingOverload, ctx.File, span,
-                $"no overload of '{display}' matches ({DescribeArgs(args)})");
+            diag.Error(Codes.NoMatchingOverload, ctx.File, span, $"no overload of '{display}' matches ({DescribeArgs(args)})");
             return null;
         }
         if (tie)
-            diag.Error(Codes.AmbiguousOverload, ctx.File, span,
-                $"call to '{display}' is ambiguous for ({DescribeArgs(args)})");
+            diag.Error(Codes.AmbiguousOverload, ctx.File, span, $"call to '{display}' is ambiguous for ({DescribeArgs(args)})");
         return best;
     }
 
@@ -415,17 +414,9 @@ internal sealed class TypeResolver(
     /// The numeric promotion rank of the type, used to resolve binary operator widening. Ranks live in
     /// the primitive table (PrimTypes) alongside each type's other facts.
     /// </summary>
-    private static int NumRank(IrType t)
-    {
-        return t is IrPrimType p ? PrimTypes.Rank(p.CName) : 4;
-    }
+    private static int NumRank(IrType t) => t is IrPrimType p ? PrimTypes.Rank(p.CName) : 4;
 
-    private static string DescribeArgs(List<IrExpr> args)
-    {
-        var names = new string[args.Count];
-        for (int i = 0; i < args.Count; i++) names[i] = Describe(args[i].Type);
-        return string.Join(", ", names);
-    }
+    private static string DescribeArgs(List<IrExpr> args) => string.Join(", ", args.Select(a => Describe(a.Type)));
 
     #endregion
 
@@ -468,13 +459,12 @@ internal sealed class TypeResolver(
         };
     }
 
-    private static string DescribeFuncPtr(IrFuncPtrType f)
-    {
-        var pnames = new string[f.Params.Count];
-        for (int i = 0; i < f.Params.Count; i++) pnames[i] = Describe(f.Params[i]);
-        return $"func({string.Join(", ", pnames)}) -> {Describe(f.Ret)}";
-    }
+    private static string DescribeFuncPtr(IrFuncPtrType f) =>
+        $"func({string.Join(", ", f.Params.Select(Describe))}) -> {Describe(f.Ret)}";
 
+    /// <summary>
+    /// Reports a type-mismatch diagnostic when value can't be assigned to the target type.
+    /// </summary>
     private void CheckAssign(IrExpr value, IrType target, string what, ResolveCtx ctx, string code)
     {
         if (value.Type is IrResultType || target is IrResultType) return;
@@ -489,7 +479,7 @@ internal sealed class TypeResolver(
 
     private void CheckLiteralFits(IrExpr value, IrType target, string what, ResolveCtx ctx)
     {
-        if (LiteralValue(value) is not { } n) return;
+        if (LiteralValue(value) is not long n) return;
         if (target is not IrPrimType pt) return;
         if (Range(pt) is not var (lo, hi)) return;
         if (n >= lo && n <= hi) return;
@@ -505,7 +495,7 @@ internal sealed class TypeResolver(
 
     /// <summary>
     /// The inclusive range of an integer primitive, or null for a type whose range doesn't fit in a
-    /// long - 'bool', the 64-bit widths, and the non-integers.
+    /// long: 'bool', the 64-bit widths, and the non-integers.
     /// </summary>
     private static (long Lo, long Hi)? Range(IrPrimType t)
     {
@@ -520,10 +510,7 @@ internal sealed class TypeResolver(
     /// True when a known constant is representable in the given primitive. A type whose range Range
     /// can't express holds any long, which is every constant this pass can see.
     /// </summary>
-    private static bool FitsIn(long n, IrPrimType t)
-    {
-        return Range(t) is not var (lo, hi) || (n >= lo && n <= hi);
-    }
+    private static bool FitsIn(long n, IrPrimType t) => Range(t) is not var (lo, hi) || (n >= lo && n <= hi);
 
     /// <summary>
     /// The constant an expression denotes when it is an integer literal, optionally negated. Only
@@ -595,8 +582,7 @@ internal sealed class TypeResolver(
         if (c.Type is IrResultType || c.Type.IsError) return;
         if (c.Type is not IrPrimType { CName: "bool" })
         {
-            diag.Error(Codes.ConditionNotBool, ctx.File, c.Span,
-                $"condition must be 'bool', got '{Describe(c.Type)}'");
+            diag.Error(Codes.ConditionNotBool, ctx.File, c.Span, $"condition must be 'bool', got '{Describe(c.Type)}'");
             return;
         }
         WarnConstCondition(c, ctx, allowConst);
@@ -608,16 +594,20 @@ internal sealed class TypeResolver(
     /// </summary>
     private void WarnConstCondition(IrExpr c, ResolveCtx ctx, bool allowConst)
     {
-        if (c is IrLitBool lb && !allowConst)
-            diag.Warn(Codes.ConstantCondition, ctx.File, c.Span,
-                $"this condition is always {(lb.Value ? "true" : "false")}",
-                [lb.Value ? "the branch always runs" : "the branch is never taken"]);
-        else if (c is IrBinOp { Op: BinOp.Eq or BinOp.Ne or BinOp.Lt or BinOp.Le or BinOp.Gt or BinOp.Ge } b
-                 && SameStorage(b.Left, b.Right))
-            diag.Warn(Codes.SelfComparison, ctx.File, c.Span,
-                "this compares a value against itself, so the result is constant",
-                ["did you mean to compare against a different value?"]);
-        else if (IsSelfUnionComparison(c))
+        if (c is IrLitBool lb)
+        {
+            if (!allowConst)
+                diag.Warn(Codes.ConstantCondition, ctx.File, c.Span,
+                    $"this condition is always {(lb.Value ? "true" : "false")}",
+                    [lb.Value ? "the branch always runs" : "the branch is never taken"]);
+            return;
+        }
+
+        bool selfCompare =
+            (c is IrBinOp { Op: BinOp.Eq or BinOp.Ne or BinOp.Lt or BinOp.Le or BinOp.Gt or BinOp.Ge } b
+             && SameStorage(b.Left, b.Right))
+            || IsSelfUnionComparison(c);
+        if (selfCompare)
             diag.Warn(Codes.SelfComparison, ctx.File, c.Span,
                 "this compares a value against itself, so the result is constant",
                 ["did you mean to compare against a different value?"]);
@@ -632,8 +622,7 @@ internal sealed class TypeResolver(
     private void CheckLValue(IrExpr target, ResolveCtx ctx)
     {
         if (target is IrVar or IrGlobal or IrFieldLoad or IrIndex or IrDeref) return;
-        diag.Error(Codes.NotAnLvalue, ctx.File, target.Span,
-            "assignment target must be a variable, field, or element");
+        diag.Error(Codes.NotAnLvalue, ctx.File, target.Span, "assignment target must be a variable, field, or element");
     }
 
     private void CheckCompound(AssignOp op, IrExpr target, IrExpr value, ResolveCtx ctx)
@@ -656,7 +645,7 @@ internal sealed class TypeResolver(
     /// </summary>
     private IrExpr CompoundValue(AssignStmt asgn, IrExpr target, IrExpr value, ResolveCtx ctx)
     {
-        if (asgn.Op.BaseOp() is not { } op) return value;
+        if (asgn.Op.BaseOp() is not BinOp op) return value;
         CheckShiftCount(op, target.Type, value, ctx, asgn.Value.Span);
         CheckZeroDivisor(op, value, ctx, asgn.Value.Span);
         CheckMixedSignedness(op, target, value, ctx, asgn.Span);
@@ -706,7 +695,11 @@ internal sealed class TypeResolver(
         bool pointer = (from is IrPtrType || to is IrPtrType)
                        && (from is IrPtrType or IrPrimType) && (to is IrPtrType or IrPrimType);
         if (from.IsError || to.IsError) return;
-        if (from is IrVoidType || to is IrVoidType) { Reject(); return; }
+        if (from is IrVoidType || to is IrVoidType)
+        {
+            Reject();
+            return;
+        }
         if (numeric || enumInt) return;
         if (pointer)
         {
@@ -755,8 +748,8 @@ internal sealed class TypeResolver(
         AddInstantiationHint(hints, _curInst ?? ctx.CurClass);
 
     /// <summary>
-    /// The same hint for a named stamped instance, for declaration kinds a ResolveCtx doesn't carry. A
-    /// union isn't a class, so its fields resolve with no CurClass to read.
+    /// The same hint for a named stamped instance, for declaration kinds a ResolveCtx doesn't carry.
+    /// A union isn't a class, so its fields resolve with no CurClass to read.
     /// </summary>
     private void AddInstantiationHint(List<string> hints, string? instance)
     {
@@ -776,27 +769,22 @@ internal sealed class TypeResolver(
     }
 
     /// <summary>
-    /// Warns when a plain string literal contains '{name}' and 'name' is a variable actually in scope
-    /// - the signature of a '$' dropped from an interpolated string, which otherwise fails silently by
+    /// Warns when a plain string literal contains '{name}' and 'name' is a variable actually in scope:
+    /// the signature of a '$' dropped from an interpolated string, which otherwise fails silently by
     /// printing the braces verbatim.
     /// </summary>
     private void WarnIfLooksInterpolated(StrLitExpr sl, ResolveCtx ctx)
     {
-        var raw = sl.Value.AsSpan();
-        for (int i = 0; i < raw.Length; i++)
+        string raw = sl.Value;
+        for (int open = raw.IndexOf('{'); open >= 0; open = raw.IndexOf('{', open + 1))
         {
-            if (raw[i] != '{') continue;
-            int close = raw[(i + 1)..].IndexOf('}');
+            int close = raw.IndexOf('}', open + 1);
             if (close < 0) return;
-            var inner = raw.Slice(i + 1, close);
-            i += close;
-            if (inner.Length == 0 || !(char.IsLetter(inner[0]) || inner[0] == '_')) continue;
-            bool ident = true;
-            for (int j = 1; j < inner.Length && ident; j++)
-                ident = char.IsLetterOrDigit(inner[j]) || inner[j] == '_';
-            if (!ident) continue;
-            string name = inner.ToString();
-            if (ctx.Locals.Lookup(name) == null) continue;
+
+            string name = raw[(open + 1)..close];
+            open = close - 1;
+            if (!IsIdentifier(name) || ctx.Locals.Lookup(name) == null) continue;
+
             diag.Warn(Codes.MissingInterpolation, ctx.File, sl.Span,
                 $"this string contains '{{{name}}}' and '{name}' is a variable in scope, but the string is not interpolated",
                 [$"write $\"...\" to substitute the value, or escape the brace if the text is literal"]);
@@ -804,14 +792,16 @@ internal sealed class TypeResolver(
         }
     }
 
-    private static bool IsLiteral(IrExpr e)
-    {
-        return e is IrLitInt or IrLitFloat or IrLitChar or IrLitBool or IrLitString or IrLitNull or IrEnumConst;
-    }
+    private static bool IsIdentifier(string s) =>
+        s.Length > 0 && (char.IsLetter(s[0]) || s[0] == '_') && s.All(ch => char.IsLetterOrDigit(ch) || ch == '_');
+
+    private static bool IsLiteral(IrExpr e) =>
+        e is IrLitInt or IrLitFloat or IrLitChar or IrLitBool or IrLitString or IrLitNull or IrEnumConst;
 
     private static bool ComparableEq(IrExpr l, IrExpr r)
     {
-        var a = l.Type; var b = r.Type;
+        var a = l.Type;
+        var b = r.Type;
         if (a.IsError || b.IsError) return true;
         if (l is IrLitNull || r is IrLitNull)
             return (l is IrLitNull ? b : a) is IrClassRef or IrPtrType or IrFuncPtrType;
@@ -829,10 +819,7 @@ internal sealed class TypeResolver(
 
     #region Control-flow analysis
 
-    private static bool ReturnsList(IReadOnlyList<IrStmt> stmts)
-    {
-        return stmts.Any(DefinitelyReturns);
-    }
+    private static bool ReturnsList(IReadOnlyList<IrStmt> stmts) => stmts.Any(DefinitelyReturns);
 
     private static bool DefinitelyReturns(IrStmt s)
     {
@@ -847,10 +834,8 @@ internal sealed class TypeResolver(
             IrFor f => (f.Cond == null || f.Cond is IrLitBool { Value: true }) && !HasLoopBreak(f.Body),
             IrPanic => true,
             IrTryCatch t => DefinitelyReturns(t.Try) && DefinitelyReturns(t.Catch),
-            IrSwitch sw => sw.Default != null && sw.Cases.All(c => DefinitelyReturns(c.Body))
-                           && DefinitelyReturns(sw.Default),
-            IrMatch ms => ms.Cases.All(c => DefinitelyReturns(c.Body))
-                          && (ms.Default == null || DefinitelyReturns(ms.Default)),
+            IrSwitch sw => sw.Default != null && sw.Cases.All(c => DefinitelyReturns(c.Body)) && DefinitelyReturns(sw.Default),
+            IrMatch ms => ms.Cases.All(c => DefinitelyReturns(c.Body)) && (ms.Default == null || DefinitelyReturns(ms.Default)),
             IrDeclVar or IrAssign or IrExprStmt => false,
             IrForIn => false,
             IrDefer => false,
@@ -870,8 +855,8 @@ internal sealed class TypeResolver(
     }
 
     /// <summary>
-    /// True when statement contains a 'break' that would exit the enclosing loop. Doesn't descend into
-    /// nested loops, whose breaks target the inner loop instead. A catch handler is part of the
+    /// True when statement contains a 'break' that would exit the enclosing loop. Doesn't descend
+    /// into nested loops, whose breaks target the inner loop instead. A catch handler is part of the
     /// enclosing loop, so a 'break' inside one does exit it.
     /// </summary>
     private static bool HasLoopBreak(IrStmt s)
@@ -925,8 +910,7 @@ internal sealed class TypeResolver(
                "either make the whole body native - put 'native' after the signature instead of inside " +
                "the braces - or have the native block store its result in a local and return that local"]
             : [];
-        diag.Error(Codes.MissingReturn, ctx.File, span,
-            $"'{display}' must return '{Describe(ret)}' on every path", hints);
+        diag.Error(Codes.MissingReturn, ctx.File, span, $"'{display}' must return '{Describe(ret)}' on every path", hints);
     }
 
     private static bool HasNativeStmt(IReadOnlyList<IrStmt> stmts)
@@ -936,6 +920,10 @@ internal sealed class TypeResolver(
         return finder.Found;
     }
 
+    /// <summary>
+    /// Reports whether a native block appears anywhere in a statement subtree. Built on IrWalker so a
+    /// new statement kind can't quietly hide one.
+    /// </summary>
     private sealed class NativeStmtFinder : IrWalker
     {
         public bool Found { get; private set; }
@@ -961,16 +949,15 @@ internal sealed class TypeResolver(
         if (visitor.Native) return;
         CheckDefiniteAssignment(body, ctx);
         var seen = new HashSet<string>();
-        for (int i = 0; i < visitor.Decls.Count; i++)
+        foreach (var (name, sp) in visitor.Decls)
         {
-            var (name, sp) = visitor.Decls[i];
             if (seen.Add(name) && !DeliberatelyUnused(name) && !visitor.Used.Contains(name))
                 diag.Warn(Codes.UnusedVariable, ctx.File, sp, $"unused variable '{name}'");
         }
+
         if (pars == null) return;
-        for (int i = 0; i < pars.Length; i++)
+        foreach (var p in pars)
         {
-            var p = pars[i];
             if (DeliberatelyUnused(p.Name)) continue;
             // we only warn when the name isn't mentioned anywhere in the body at all
             if (visitor.Used.Contains(p.Name) || seen.Contains(p.Name)) continue;
@@ -1051,13 +1038,10 @@ internal sealed class TypeResolver(
     }
 
     /// <summary>
-    /// True when statement list leaves its handler on every path - either by supplying a value with
+    /// True when statement list leaves its handler on every path: either by supplying a value with
     /// `assign`, or by transferring control out entirely.
     /// </summary>
-    private static bool AssignsOrExitsList(IReadOnlyList<IrStmt> stmts)
-    {
-        return stmts.Any(AssignsOrExits);
-    }
+    private static bool AssignsOrExitsList(IReadOnlyList<IrStmt> stmts) => stmts.Any(AssignsOrExits);
 
     private static bool AssignsOrExits(IrStmt s)
     {
@@ -1069,10 +1053,8 @@ internal sealed class TypeResolver(
             IrUnsafeBlock u => AssignsOrExitsList(u.Body.Stmts),
             IrIf i => i.Else != null && AssignsOrExits(i.Then) && AssignsOrExits(i.Else),
             IrTryCatch t => AssignsOrExits(t.Try) && AssignsOrExits(t.Catch),
-            IrSwitch sw => sw.Default != null && sw.Cases.All(c => AssignsOrExits(c.Body))
-                           && AssignsOrExits(sw.Default),
-            IrMatch ms => ms.Cases.All(c => AssignsOrExits(c.Body))
-                          && (ms.Default == null || AssignsOrExits(ms.Default)),
+            IrSwitch sw => sw.Default != null && sw.Cases.All(c => AssignsOrExits(c.Body)) && AssignsOrExits(sw.Default),
+            IrMatch ms => ms.Cases.All(c => AssignsOrExits(c.Body)) && (ms.Default == null || AssignsOrExits(ms.Default)),
             _ => DefinitelyReturns(s)
         };
     }
@@ -1099,7 +1081,7 @@ internal sealed class TypeResolver(
 
     /// <summary>
     /// Whole-body backstop for throws placement. ForbidNestedThrows is opt-in, so a position nobody
-    /// thought of lets an IrThrowsCall reach the emitter and die; this is opt-out, reporting anything
+    /// thought of lets an IrThrowsCall reach the emitter and die. This is opt-out, reporting anything
     /// outside the two positions the language permits.
     /// </summary>
     private void CheckThrowsPlacement(IrBlock body, ResolveCtx ctx)
@@ -1109,7 +1091,7 @@ internal sealed class TypeResolver(
 
     /// <summary>
     /// The walker behind CheckThrowsPlacement. WalkStmt routes the one legal root slot through
-    /// WalkRoot, which permits a throwing call and keeps checking below it; every other path lands in
+    /// WalkRoot, which permits a throwing call and keeps checking below it. Every other path lands in
     /// WalkExpr, where a throwing call is by definition nested.
     /// </summary>
     private sealed class ThrowsPlacementCheck(DiagnosticBag diag, string file) : IrWalker
@@ -1120,10 +1102,19 @@ internal sealed class TypeResolver(
         {
             switch (s)
             {
-                case IrDeclVar { Init: not null } d: WalkRoot(d.Init); break;
-                case IrExprStmt e: WalkRoot(e.Expr); break;
-                case IrAssign { Op: AssignOp.Assign } a: WalkExpr(a.Target); WalkRoot(a.Value); break;
-                default: base.WalkStmt(s); break;
+                case IrDeclVar { Init: not null } d:
+                    WalkRoot(d.Init);
+                    break;
+                case IrExprStmt e:
+                    WalkRoot(e.Expr);
+                    break;
+                case IrAssign { Op: AssignOp.Assign } a:
+                    WalkExpr(a.Target);
+                    WalkRoot(a.Value);
+                    break;
+                default:
+                    base.WalkStmt(s);
+                    break;
             }
         }
 
@@ -1131,8 +1122,13 @@ internal sealed class TypeResolver(
         {
             switch (e)
             {
-                case IrCatchCall cc: WalkRoot(cc.Call); WalkStmt(cc.Handler); break;
-                case IrThrowsCall tc: foreach (var a in tc.Args) WalkExpr(a); break;
+                case IrCatchCall cc:
+                    WalkRoot(cc.Call);
+                    WalkStmt(cc.Handler);
+                    break;
+                case IrThrowsCall tc:
+                    foreach (var a in tc.Args) WalkExpr(a);
+                    break;
                 case IrThrowsInstanceCall ti:
                     WalkExpr(ti.Recv);
                     foreach (var a in ti.Args) WalkExpr(a);
@@ -1162,9 +1158,8 @@ internal sealed class TypeResolver(
         /// </summary>
         private void Report(TextSpan span, string message, string[]? hints)
         {
-            foreach (var d in diag.All)
-                if (d.Code == Codes.ThrowsOutsideTry && d.Loc.Span == span) return;
-            diag.Error(Codes.ThrowsOutsideTry, file, span, message, hints);
+            if (!PlacementReported(diag, span))
+                diag.Error(Codes.ThrowsOutsideTry, file, span, message, hints);
         }
     }
 
@@ -1176,26 +1171,27 @@ internal sealed class TypeResolver(
     {
         if (e == null) return;
         if (!allowRoot && e is IrThrowsCall or IrThrowsInstanceCall)
-            diag.Error(Codes.ThrowsOutsideTry, ctx.File, e.Span,
-                "throwing call cannot appear inside a larger expression");
+            diag.Error(Codes.ThrowsOutsideTry, ctx.File, e.Span, "throwing call cannot appear inside a larger expression");
+
+        // everything below the root is nested by definition
+        void Inner(params IEnumerable<IrExpr?> xs)
+        {
+            foreach (var x in xs) ForbidNestedThrows(x, ctx, false);
+        }
 
         switch (e)
         {
-            case IrFieldLoad fl: ForbidNestedThrows(fl.Obj, ctx, false); break;
-            case IrIndex ix: ForbidNestedThrows(ix.Obj, ctx, false); ForbidNestedThrows(ix.Idx, ctx, false); break;
-            case IrStaticCall sc:
-                for (int i = 0; i < sc.Args.Count; i++) ForbidNestedThrows(sc.Args[i], ctx, false);
-                break;
+            case IrFieldLoad fl: Inner(fl.Obj); break;
+            case IrIndex ix: Inner(ix.Obj, ix.Idx); break;
+            case IrStaticCall sc: Inner(sc.Args); break;
             case IrInstanceCall ic:
-                ForbidNestedThrows(ic.Recv, ctx, false);
-                for (int i = 0; i < ic.Args.Count; i++) ForbidNestedThrows(ic.Args[i], ctx, false);
+                Inner(ic.Recv);
+                Inner(ic.Args);
                 break;
-            case IrThrowsCall tc:
-                for (int i = 0; i < tc.Args.Count; i++) ForbidNestedThrows(tc.Args[i], ctx, false);
-                break;
+            case IrThrowsCall tc: Inner(tc.Args); break;
             case IrThrowsInstanceCall ti:
-                ForbidNestedThrows(ti.Recv, ctx, false);
-                for (int i = 0; i < ti.Args.Count; i++) ForbidNestedThrows(ti.Args[i], ctx, false);
+                Inner(ti.Recv);
+                Inner(ti.Args);
                 break;
             case IrCatchCall cc:
                 if (!allowRoot)
@@ -1203,34 +1199,26 @@ internal sealed class TypeResolver(
                 else
                     ForbidNestedThrows(cc.Call, ctx, allowRoot: true);
                 break;
-            case IrBinOp b: ForbidNestedThrows(b.Left, ctx, false); ForbidNestedThrows(b.Right, ctx, false); break;
-            case IrTernary t: ForbidNestedThrows(t.Cond, ctx, false); ForbidNestedThrows(t.Then, ctx, false); ForbidNestedThrows(t.Else, ctx, false); break;
-            case IrUnaryOp u: ForbidNestedThrows(u.Operand, ctx, false); break;
-            case IrPostfix p: ForbidNestedThrows(p.Operand, ctx, false); break;
-            case IrCast c: ForbidNestedThrows(c.Value, ctx, false); break;
-            case IrNew n:
-                for (int i = 0; i < n.Args.Count; i++) ForbidNestedThrows(n.Args[i], ctx, false);
-                break;
+            case IrBinOp b: Inner(b.Left, b.Right); break;
+            case IrTernary t: Inner(t.Cond, t.Then, t.Else); break;
+            case IrUnaryOp u: Inner(u.Operand); break;
+            case IrPostfix p: Inner(p.Operand); break;
+            case IrCast c: Inner(c.Value); break;
+            case IrNew n: Inner(n.Args); break;
             case IrNewInit ni:
-                for (int i = 0; i < ni.Args.Count; i++) ForbidNestedThrows(ni.Args[i], ctx, false);
-                for (int i = 0; i < ni.Inits.Count; i++) ForbidNestedThrows(ni.Inits[i], ctx, false);
+                Inner(ni.Args);
+                Inner(ni.Inits);
                 break;
-            case IrArrayLit al:
-                for (int i = 0; i < al.Elems.Count; i++) ForbidNestedThrows(al.Elems[i], ctx, false);
-                break;
-            case IrInterp ip:
-                for (int i = 0; i < ip.Parts.Count; i++) ForbidNestedThrows(ip.Parts[i], ctx, false);
-                break;
-            case IrAddrOf a: ForbidNestedThrows(a.Target, ctx, false); break;
-            case IrDeref d: ForbidNestedThrows(d.Ptr, ctx, false); break;
+            case IrArrayLit al: Inner(al.Elems); break;
+            case IrInterp ip: Inner(ip.Parts); break;
+            case IrAddrOf a: Inner(a.Target); break;
+            case IrDeref d: Inner(d.Ptr); break;
             case IrIndirectCall ic:
-                ForbidNestedThrows(ic.Target, ctx, false);
-                for (int i = 0; i < ic.Args.Count; i++) ForbidNestedThrows(ic.Args[i], ctx, false);
+                Inner(ic.Target);
+                Inner(ic.Args);
                 break;
-            case IrUnionConstruct uc:
-                for (int i = 0; i < uc.Args.Count; i++) ForbidNestedThrows(uc.Args[i], ctx, false);
-                break;
-            case IrUnionField uf: ForbidNestedThrows(uf.Union, ctx, false); break;
+            case IrUnionConstruct uc: Inner(uc.Args); break;
+            case IrUnionField uf: Inner(uf.Union); break;
         }
     }
 
@@ -1255,8 +1243,7 @@ internal sealed class TypeResolver(
     /// assignment right-hand side. Both name storage the result lands in, which is what a handler's
     /// 'assign' needs and what makes propagation well-defined.
     /// </summary>
-    private IrExpr CheckRootThrowsValue(IrExpr value, IrType targetType, string what,
-                                        ResolveCtx ctx, TextSpan span)
+    private IrExpr CheckRootThrowsValue(IrExpr value, IrType targetType, string what, ResolveCtx ctx, TextSpan span)
     {
         ForbidNestedThrows(value, ctx, allowRoot: true);
 
@@ -1286,10 +1273,12 @@ internal sealed class TypeResolver(
     /// </summary>
     private void ReportPlacementOnce(TextSpan span, string message, string[]? hints, ResolveCtx ctx)
     {
-        foreach (var d in diag.All)
-            if (d.Code == Codes.ThrowsOutsideTry && d.Loc.Span == span) return;
-        diag.Error(Codes.ThrowsOutsideTry, ctx.File, span, message, hints);
+        if (!PlacementReported(diag, span))
+            diag.Error(Codes.ThrowsOutsideTry, ctx.File, span, message, hints);
     }
+
+    private static bool PlacementReported(DiagnosticBag diag, TextSpan span) =>
+        diag.All.Any(d => d.Code == Codes.ThrowsOutsideTry && d.Loc.Span == span);
 
     /// <summary>
     /// Rejects a throwing call in an assignment form that has nowhere to put the result: a compound
@@ -1299,7 +1288,7 @@ internal sealed class TypeResolver(
     {
         if (value is not (IrCatchCall or IrThrowsCall or IrThrowsInstanceCall)) return;
         // We report this on the value's own span where our backstop check would fire too,
-        // too - that is what stops the two from both firing.
+        // too. That is what stops the two from both firing.
         diag.Error(Codes.ThrowsOutsideTry, ctx.File, value.Span,
             $"a throwing call cannot be the value of {form}",
             ["bind it first: 'let T tmp = f() catch { assign <fallback>; };', then use 'tmp' here"]);
@@ -1321,7 +1310,7 @@ internal sealed class TypeResolver(
             IrDeref d => IsPure(d.Ptr),
 
             // Calls are assumed impure, but this one is compiler-generated and only reads its
-            // two by-value arguments - so 'u == v;' written where 'u = v;' was meant is still
+            // two by-value args, so if someone accidentally writes 'u == v;' instead of 'u = v;' we still
             // reported as a statement with no effect, exactly as 'i == j;' is.
             IrStaticCall sc when IsUnionEqCall(sc) => sc.Args.All(IsPure),
 
@@ -1343,7 +1332,7 @@ internal sealed class TypeResolver(
 
     /// <summary>
     /// Walks a body in execution order tracking which uninitialised locals have been stored into.
-    /// Built on IrWalker only for the expression side; statement order and branch merging are explicit
+    /// Built on IrWalker only for the expression side. Statement order and branch merging are explicit
     /// here, because both matter and IrWalker's traversal order doesn't promise either.
     /// </summary>
     private sealed class DefiniteAssignment
@@ -1380,11 +1369,20 @@ internal sealed class TypeResolver(
                 case IrBlock b:
                     foreach (var st in b.Stmts) WalkStmt(st);
                     break;
-                case IrUnsafeBlock u: WalkStmt(u.Body); break;
+                case IrUnsafeBlock u:
+                    WalkStmt(u.Body);
+                    break;
 
                 case IrDeclVar d:
-                    if (d.Init != null) { WalkExpr(d.Init); _assigned.Add(d.Name); }
-                    else if (d.Type is IrPrimType) _pending[d.Name] = d.Span;
+                    if (d.Init != null)
+                    {
+                        WalkExpr(d.Init);
+                        _assigned.Add(d.Name);
+                    }
+                    else if (d.Type is IrPrimType)
+                    {
+                        _pending[d.Name] = d.Span;
+                    }
                     break;
 
                 case IrAssign a:
@@ -1396,15 +1394,22 @@ internal sealed class TypeResolver(
 
                 case IrIf i:
                     WalkExpr(i.Cond);
-                    PreAssign(i.Then); PreAssign(i.Else);
+                    PreAssign(i.Then);
+                    PreAssign(i.Else);
                     WalkStmt(i.Then);
                     if (i.Else != null) WalkStmt(i.Else);
                     break;
 
-                case IrWhile w: PreAssign(w.Body); WalkExpr(w.Cond); WalkStmt(w.Body); break;
+                case IrWhile w:
+                    // the loop body runs again after itself, so we count its stores before its reads
+                    PreAssign(w.Body);
+                    WalkExpr(w.Cond);
+                    WalkStmt(w.Body);
+                    break;
                 case IrFor f:
                     if (f.Init != null) WalkStmt(f.Init);
-                    PreAssign(f.Body); PreAssign(f.Step);
+                    PreAssign(f.Body);
+                    PreAssign(f.Step);
                     if (f.Cond != null) WalkExpr(f.Cond);
                     WalkStmt(f.Body);
                     if (f.Step != null) WalkStmt(f.Step);
@@ -1416,7 +1421,12 @@ internal sealed class TypeResolver(
                     WalkStmt(fi.Body);
                     break;
 
-                case IrTryCatch t: PreAssign(t.Try); PreAssign(t.Catch); WalkStmt(t.Try); WalkStmt(t.Catch); break;
+                case IrTryCatch t:
+                    PreAssign(t.Try);
+                    PreAssign(t.Catch);
+                    WalkStmt(t.Try);
+                    WalkStmt(t.Catch);
+                    break;
                 case IrSwitch sw:
                     WalkExpr(sw.Scrutinee);
                     foreach (var c in sw.Cases) PreAssign(c.Body);
@@ -1428,16 +1438,33 @@ internal sealed class TypeResolver(
                     WalkExpr(m.Scrutinee);
                     foreach (var c in m.Cases) PreAssign(c.Body);
                     PreAssign(m.Default);
-                    foreach (var c in m.Cases) { foreach (var b2 in c.Binds) _assigned.Add(b2.BindName); WalkStmt(c.Body); }
+                    foreach (var c in m.Cases)
+                    {
+                        foreach (var b2 in c.Binds) _assigned.Add(b2.BindName);
+                        WalkStmt(c.Body);
+                    }
                     if (m.Default != null) WalkStmt(m.Default);
                     break;
-                case IrDefer d2: PreAssign(d2.Action); break;
-                case IrReturn r: if (r.Value != null) WalkExpr(r.Value); break;
-                case IrExprStmt es: WalkExpr(es.Expr); break;
-                case IrAssignValue av: WalkExpr(av.Value); break;
-                case IrNativeStmt: _assigned.UnionWith(_pending.Keys); break;
+                case IrDefer d2:
+                    PreAssign(d2.Action);
+                    break;
+                case IrReturn r:
+                    WalkExpr(r.Value);
+                    break;
+                case IrExprStmt es:
+                    WalkExpr(es.Expr);
+                    break;
+                case IrAssignValue av:
+                    WalkExpr(av.Value);
+                    break;
+                case IrNativeStmt:
+                    // native code could've stored anything here, so I give it the benefit of the doubt
+                    _assigned.UnionWith(_pending.Keys);
+                    break;
 
-                default: NodeCoverage.AssertNoNestedFlow(s, "TypeResolver.DefiniteAssignment"); break;
+                default:
+                    NodeCoverage.AssertNoNestedFlow(s, "TypeResolver.DefiniteAssignment");
+                    break;
             }
         }
 
@@ -1453,30 +1480,45 @@ internal sealed class TypeResolver(
                         _assigned.Add(v.Name);
                     }
                     break;
-                case IrAddrOf { Target: IrVar av }: _assigned.Add(av.Name); break;
-                case IrCatchCall cc: WalkExpr(cc.Call); PreAssign(cc.Handler); WalkStmt(cc.Handler); break;
+                case IrAddrOf { Target: IrVar av }:
+                    _assigned.Add(av.Name);
+                    break;
+                case IrCatchCall cc:
+                    WalkExpr(cc.Call);
+                    PreAssign(cc.Handler);
+                    WalkStmt(cc.Handler);
+                    break;
                 default:
                     foreach (var child in Children(e)) WalkExpr(child);
                     break;
             }
         }
 
-        private static IEnumerable<IrExpr> Children(IrExpr e)
-        {
-            var c = new ChildCollector();
-            return c.Of(e);
-        }
+        /// <summary>
+        /// The sub-expressions of a node, gathered through IrWalker so a new expression kind can't hide a
+        /// read from this pass.
+        /// </summary>
+        private static IEnumerable<IrExpr> Children(IrExpr e) => new ChildCollector().Of(e);
 
         private sealed class ChildCollector : IrWalker
         {
             private readonly List<IrExpr> _out = [];
             private bool _root = true;
 
-            public List<IrExpr> Of(IrExpr e) { WalkExpr(e); return _out; }
+            public List<IrExpr> Of(IrExpr e)
+            {
+                WalkExpr(e);
+                return _out;
+            }
 
             protected override void WalkExpr(IrExpr e)
             {
-                if (_root) { _root = false; base.WalkExpr(e); return; }
+                if (_root)
+                {
+                    _root = false;
+                    base.WalkExpr(e);
+                    return;
+                }
                 _out.Add(e);
             }
         }
@@ -1509,10 +1551,10 @@ internal sealed class TypeResolver(
 
     private void WarnUnsafeManagedTemporary(IrBlock body, ResolveCtx ctx)
     {
-        var finder = new UnsafeAllocFinder(IsManagedRef,
-            sym.IntrinsicOrNull(Roles.Retain), sym.IntrinsicOrNull(Roles.Release));
+        var finder = new UnsafeAllocFinder(IsManagedRef, sym.IntrinsicOrNull(Roles.Retain), sym.IntrinsicOrNull(Roles.Release));
         finder.Run(body);
-        if (finder.HandManaged || finder.Found is not { } site) return;
+        var site = finder.Found;
+        if (finder.HandManaged || site == null) return;
 
         diag.Warn(Codes.UnsafeAllocatingTemporary, ctx.File, site.Span,
             $"this builds a '{Describe(site.Type)}' inside an 'unsafe' block, where it is never released",
@@ -1523,7 +1565,7 @@ internal sealed class TypeResolver(
 
     /// <summary>
     /// Finds the first expression in an unsafe block that allocates a managed value: an interpolation,
-    /// a 'new', or a call handing one back. Reading an existing managed binding is fine - nothing was
+    /// a 'new', or a call handing one back. Reading an existing managed binding is fine. Nothing was
     /// allocated, so nothing leaks.
     /// </summary>
     private sealed class UnsafeAllocFinder(Func<IrType, bool> isManaged, string? retain, string? release)
@@ -1551,13 +1593,21 @@ internal sealed class TypeResolver(
 
         protected override void WalkExpr(IrExpr e)
         {
-            if (e is IrStaticCall sc && (sc.CName == retain || sc.CName == release)) HandManaged = true;
+            if (e is IrStaticCall sc && IsArcCall(sc)) HandManaged = true;
             if (Found == null && !ReferenceEquals(e, _owned) && Allocates(e) && isManaged(e.Type)) Found = e;
             base.WalkExpr(e);
         }
 
-        private static bool Allocates(IrExpr e) =>
-            e is IrInterp or IrNew or IrNewInit or IrStaticCall or IrInstanceCall
+        /// <summary>
+        /// True for a call to the retain/release intrinsics.
+        private bool IsArcCall(IrStaticCall sc)
+        {
+            if (sc.CName == retain || sc.CName == release) return true;
+            return sc.Args.Count == 1 && sc.Args[0].Type is IrUnionType ut
+                && (sc.CName == Mangler.UnionRetain(ut.Name) || sc.CName == Mangler.UnionRelease(ut.Name));
+        }
+
+        private static bool Allocates(IrExpr e) => e is IrInterp or IrNew or IrNewInit or IrStaticCall or IrInstanceCall
                 or IrThrowsCall or IrThrowsInstanceCall or IrIndirectCall;
     }
 
@@ -1574,20 +1624,25 @@ internal sealed class TypeResolver(
              $"use 'List[{Describe(at.Elem)}]' for owned elements, or clear the slots by hand before it dies"]);
     }
 
-    // The four relational operators, which - unlike '==' and '!=' - never derive from one another.
+    // The four relational operators, which, unlike '==' and '!=', never derive from one another.
     private static readonly string[] Relational = ["<", ">", "<=", ">="];
 
     private void WarnPartialRelationalSet(ClassDecl cd, ResolveCtx ctx)
     {
         var declared = new HashSet<string>();
         foreach (var m in cd.Members)
+        {
             if (m is OperatorDecl { Params.Length: 1 } od && Relational.Contains(od.Op)) declared.Add(od.Op);
+        }
         if (declared.Count == 0) return;
 
+        // < needs >, <= needs >=, and the other way round
         var missing = new List<string>();
-        foreach (var (a, b) in (ReadOnlySpan<(string, string)>)[("<", ">"), ("<=", ">=")])
+        foreach (var (a, b) in new[] { ("<", ">"), ("<=", ">=") })
+        {
             if (declared.Contains(a) != declared.Contains(b))
                 missing.Add(declared.Contains(a) ? b : a);
+        }
         if (missing.Count == 0) return;
 
         string shown = Mangler.DisplayName(cd.Name);
@@ -1662,11 +1717,12 @@ internal sealed class TypeResolver(
     /// Collapses a statement list to a single statement when the list has exactly one entry, avoiding
     /// an unnecessary nested block in the common case.
     /// </summary>
-    private static IrStmt Seq(List<IrStmt> stmts, TextSpan span)
-    {
-        return stmts.Count == 1 ? stmts[0] with { Span = span } : new IrBlock(stmts) { Span = span };
-    }
+    private static IrStmt Seq(List<IrStmt> stmts, TextSpan span) =>
+        stmts.Count == 1 ? stmts[0] with { Span = span } : new IrBlock(stmts) { Span = span };
 
+    /// <summary>
+    /// Computes the common type for two ternary arms, or null when they can't be unified.
+    /// </summary>
     private static IrType? UnifyTernary(IrExpr a, IrExpr b)
     {
         if (a is IrLitNull && b is IrLitNull) return null;
@@ -1676,9 +1732,11 @@ internal sealed class TypeResolver(
         if (IsNum(a.Type) && IsNum(b.Type)) return NumRank(a.Type) >= NumRank(b.Type) ? a.Type : b.Type;
         if (a.Type.IsString && b.Type.IsString) return IrType.String;
         if (a.Type is IrPtrType ap && b.Type is IrPtrType bp)
-            return ap.Inner == bp.Inner ? a.Type
-                : ap.Inner is IrVoidType ? a.Type
-                : bp.Inner is IrVoidType ? b.Type : null;
+        {
+            // void* wins here just like it does in C, so we widen to it
+            if (ap.Inner == bp.Inner || ap.Inner is IrVoidType) return a.Type;
+            if (bp.Inner is IrVoidType) return b.Type;
+        }
         return null;
     }
 
@@ -1698,11 +1756,8 @@ internal sealed class TypeResolver(
     {
         if (expected is IrArrayType at && e is IrArrayLit lit && lit.Elems.Count == at.Size)
         {
-            var coerced = new List<IrExpr>(lit.Elems.Count);
-            for (int i = 0; i < lit.Elems.Count; i++)
-            {
-                coerced.Add(Coerce(lit.Elems[i], at.Elem, ctx));
-            }
+            var coerced = new List<IrExpr>();
+            foreach (var el in lit.Elems) coerced.Add(Coerce(el, at.Elem, ctx));
             return new IrArrayLit(Arr(at.Elem, at.Size), coerced) { Span = e.Span };
         }
         return e;
@@ -1769,6 +1824,12 @@ internal sealed class TypeResolver(
         };
     }
 
+    /// <summary>
+    /// Extracts the class name from a class-reference type only. Unlike ClassNameOf, this doesn't
+    /// follow pointer indirection.
+    /// </summary>
+    private static string? DirectClassNameOf(IrType t) => t is IrClassRef cr ? cr.ClassName : null;
+
     #endregion
 
     #region Scope stack
@@ -1783,26 +1844,28 @@ internal sealed class TypeResolver(
         // a redeclaration there, not a fresh binding.
         private readonly bool _isParams;
 
-        public ScopeStack() { _parent = null; _vars = []; _refs = []; }
+        public ScopeStack()
+        {
+            _parent = null;
+            _vars = [];
+            _refs = [];
+        }
 
         private ScopeStack(ScopeStack parent, bool isParams)
         {
-            _parent = parent; _vars = []; _refs = []; _isParams = isParams;
+            _parent = parent;
+            _vars = [];
+            _refs = [];
+            _isParams = isParams;
         }
 
-        public ScopeStack Push(bool isParams = false)
-        {
-            return new(this, isParams);
-        }
+        public ScopeStack Push(bool isParams = false) => new(this, isParams);
 
         /// <summary>
-        /// True when declaring the name here would collide with a parameter of the enclosing function over
-        /// shadowing it, since both end up in the same C scope.
+        /// True when declaring the name here would collide with a parameter of the enclosing function
+        /// over shadowing it, since both end up in the same C scope.
         /// </summary>
-        public bool CollidesWithParam(string name)
-        {
-            return _parent is { _isParams: true } p && p._vars.ContainsKey(name);
-        }
+        public bool CollidesWithParam(string name) => _parent is { _isParams: true } p && p._vars.ContainsKey(name);
 
         /// <summary>
         /// Declares a variable with the given name and type in the current scope. When isRef is true, the
@@ -1814,10 +1877,7 @@ internal sealed class TypeResolver(
             if (isRef) _refs.Add(name);
         }
 
-        public bool DeclaredHere(string name)
-        {
-            return _vars.ContainsKey(name);
-        }
+        public bool DeclaredHere(string name) => _vars.ContainsKey(name);
 
         public bool ShadowsOuter(string name)
         {
@@ -1868,84 +1928,42 @@ internal sealed class TypeResolver(
         IrType? RetType = null,
         bool InProcessInit = false)
     {
-        public ResolveCtx WithClass(string c)
-        {
-            return this with { CurClass = c };
-        }
+        public ResolveCtx WithClass(string c) => this with { CurClass = c };
 
-        public ResolveCtx WithFunc(string f)
-        {
-            return this with { CurFunc = f };
-        }
+        public ResolveCtx WithFunc(string f) => this with { CurFunc = f };
 
-        public ResolveCtx WithStatic(bool s)
-        {
-            return this with { InStatic = s };
-        }
+        public ResolveCtx WithStatic(bool s) => this with { InStatic = s };
 
-        public ResolveCtx WithUnsafe(bool u)
-        {
-            return this with { InUnsafe = u };
-        }
+        public ResolveCtx WithUnsafe(bool u) => this with { InUnsafe = u };
 
-        public ResolveCtx WithTry(string label)
-        {
-            return this with { InTry = true, CatchLabel = label };
-        }
+        public ResolveCtx WithTry(string label) => this with { InTry = true, CatchLabel = label };
 
-        public ResolveCtx WithThrowsFunc(bool t)
-        {
-            return this with { InThrowsFunc = t };
-        }
+        public ResolveCtx WithThrowsFunc(bool t) => this with { InThrowsFunc = t };
 
-        public ResolveCtx WithRealm(Realm r)
-        {
-            return this with { Realm = r };
-        }
+        public ResolveCtx WithRealm(Realm r) => this with { Realm = r };
 
-        public ResolveCtx WithCatchHandler(IrType assignType)
-        {
-            return this with { AssignType = assignType, CatchWrapped = false };
-        }
+        public ResolveCtx WithCatchHandler(IrType assignType) => this with { AssignType = assignType, CatchWrapped = false };
 
         /// <summary>
         /// Returns a context marking the call about to be resolved as carrying its own `catch` handler, so
         /// CheckThrowsHandled accepts it. Cleared again for the call's arguments, which are ordinary
         /// sub-expressions and get no such dispensation.
         /// </summary>
-        public ResolveCtx WithCatchWrapped()
-        {
-            return this with { CatchWrapped = true };
-        }
+        public ResolveCtx WithCatchWrapped() => this with { CatchWrapped = true };
 
-        public ResolveCtx WithDefer()
-        {
-            return this with { InDefer = true };
-        }
+        public ResolveCtx WithDefer() => this with { InDefer = true };
 
-        public ResolveCtx PushScope(bool isParams = false)
-        {
-            return this with { Locals = Locals.Push(isParams) };
-        }
+        public ResolveCtx PushScope(bool isParams = false) => this with { Locals = Locals.Push(isParams) };
     }
 
     #endregion
 
     #region Type predicates
-    private static bool IsNum(IrType t)
-    {
-        return t.IsNumeric || t.IsFloat;
-    }
+    private static bool IsNum(IrType t) => t.IsNumeric || t.IsFloat;
 
-    private static bool IsArith(IrType t)
-    {
-        return IsNum(t) && t is not IrPrimType { CName: "bool" };
-    }
+    private static bool IsArith(IrType t) => IsNum(t) && t is not IrPrimType { CName: "bool" };
 
-    private static bool IsInteger(IrType t)
-    {
-        return t.IsNumeric && t is not IrPrimType { CName: "bool" };
-    }
+    private static bool IsInteger(IrType t) => t.IsNumeric && t is not IrPrimType { CName: "bool" };
 
     #endregion
 
@@ -1960,6 +1978,7 @@ internal sealed class TypeResolver(
         var module = new IrModule([], [], [], [], [], _arrays, [], sym, _fnPtrs, []);
         foreach (var (prog, file) in programs)
             CollectFuncTemplates(prog.Items, Realm.None, file);
+
         foreach (var (prog, file) in programs)
         {
             _fileScope = visible.GetValueOrDefault(file, [file]);
@@ -1976,7 +1995,7 @@ internal sealed class TypeResolver(
     }
 
     /// <summary>
-    /// The module scope a top-level item resolves under - the enclosing file's, except for a stamped
+    /// The module scope a top-level item resolves under: the enclosing file's, except for a stamped
     /// generic instance, which the Monomorphizer splices into the template's file though its type
     /// arguments were named at the use site.
     /// </summary>
@@ -2013,12 +2032,12 @@ internal sealed class TypeResolver(
     private void CollectFuncTemplates(TopLevel[] items, Realm realm, string file)
     {
         foreach (var item in items)
+        {
             switch (item)
             {
                 case FuncDecl fd when fd.GenericParams.Length > 0:
-                    if (!_fnTmpls.TryGetValue(fd.Name, out var bucket))
-                        _fnTmpls[fd.Name] = bucket = [];
-                    bucket.Add((fd, file, realm, (fd.Modifiers & Modifiers.Private) != 0));
+                    if (!_fnTmpls.ContainsKey(fd.Name)) _fnTmpls[fd.Name] = [];
+                    _fnTmpls[fd.Name].Add((fd, file, realm, (fd.Modifiers & Modifiers.Private) != 0));
                     break;
                 case ContextDecl cd:
                     CollectFuncTemplates(cd.Items, cd.Kind, file);
@@ -2028,10 +2047,13 @@ internal sealed class TypeResolver(
                     break;
                 case ClassDecl cls:
                     foreach (var m in cls.Members)
+                    {
                         if (m is MethodDecl md && md.GenericParams.Length > 0)
                             _mthTmpls[new MemberKey(cls.Name, md.Name)] = (md, file, realm);
+                    }
                     break;
             }
+        }
     }
 
     private (NativeSection, Visibility) Unknown(string target, ResolveCtx ctx, TextSpan span)
@@ -2062,16 +2084,19 @@ internal sealed class TypeResolver(
                 if (preambles.Count > 1)
                     diag.Error(Codes.WrongAnnotationKind, ctx.File, nb.Span,
                         "a native block can carry only one '@preamble'; remove the extra one(s)");
+                // no @preamble means an ordinary types-section block in the realm it sits in
                 var pre = preambles.FirstOrDefault();
-                var (section, vis) = pre is null
-                    ? (NativeSection.Types, VisOf(ctx.Realm))
-                    : pre.Target switch
+                var (section, vis) = (NativeSection.Types, VisOf(ctx.Realm));
+                if (pre != null)
+                {
+                    (section, vis) = pre.Target switch
                     {
                         "boot" => (NativeSection.Boot, Visibility.Kernel),
                         "kernel" => (NativeSection.Preamble, Visibility.Kernel),
                         "user" => (NativeSection.Preamble, Visibility.User),
                         _ => Unknown(pre.Target, ctx, nb.Span),
                     };
+                }
                 module.NativeBlocks.Add(new IrNativeBlock(nb.Body.C, vis, section));
                 break;
             }
@@ -2108,13 +2133,14 @@ internal sealed class TypeResolver(
     private readonly HashSet<(string File, string Name)> _wrongKind = [];
 
     /// <summary>
-    /// Reports a name that a scope does declare, but as something else - the function 'Kernel.X' where
+    /// Reports a name that a scope does declare, but as something else: the function 'Kernel.X' where
     /// a type was wanted. A scope holds one meaning per name, so the outer declaration this one
     /// displaced is unreachable, and "unknown type" would be the one answer that is untrue.
     /// </summary>
     private bool ReportWrongKind(string code, string wanted, string qualified, string file, TextSpan span)
     {
-        if (Mangler.ScopedKind(qualified) is not { } have || have == wanted) return false;
+        string? have = Mangler.ScopedKind(qualified);
+        if (have == null || have == wanted) return false;
         if (!_wrongKind.Add((file, qualified))) return true;
 
         string shown = Mangler.DisplayName(qualified);
@@ -2154,8 +2180,7 @@ internal sealed class TypeResolver(
     /// A type as the user would have written it: 'Box[int]', not the mangled 'Box_int'. Structural, so
     /// it works for an instantiation that was never stamped and so has no registered display.
     /// </summary>
-    private static string Written(NamedSpec nm) =>
-        nm.Args.Length == 0
+    private static string Written(NamedSpec nm) => nm.Args.Length == 0
             ? Mangler.DisplayName(nm.Name)
             : $"{Mangler.DisplayName(nm.Name)}[{string.Join(", ", nm.Args.Select(Written))}]";
 
@@ -2180,12 +2205,12 @@ internal sealed class TypeResolver(
                 return IrType.Void;
             case FuncSpec f:
             {
-                var ps = new List<IrType>(f.Params.Length);
+                var ps = new List<IrType>();
                 foreach (var p in f.Params) ps.Add(ResolveType(p));
                 return FnPtr(ResolveType(f.Ret), ps);
             }
             case ArraySpec a:
-                // CheckType reports an invalid size; resolve defensively to size 0.
+                // CheckType already logged an error; we keep going with size 0 so downstream doesn't cascade.
                 return Arr(ResolveType(a.Elem), TryParseIntLit(a.SizeText, out var v, out _, out _) ? (int)v : 0);
             case PtrSpec p2:
                 return IrTypes.Ptr(ResolveType(p2.Inner));
@@ -2196,10 +2221,14 @@ internal sealed class TypeResolver(
                 string name = nm.Mangled;
                 if (name == "void") return IrType.Void;
                 if (BuiltinTypes.All.Contains(name))
-                    return sym.ResolveBuiltinType(name)
-                        ?? (name == BuiltinTypes.String ? IrType.String
-                          : name == BuiltinTypes.StringBuilder ? IrTypes.ClassRef(name)
-                          : IrTypes.Ptr(IrType.Void));
+                {
+                    // even a missing builtin needs some fallback type so we don't crash later
+                    var builtin = sym.ResolveBuiltinType(name);
+                    if (builtin != null) return builtin;
+                    if (name == BuiltinTypes.String) return IrType.String;
+                    if (name == BuiltinTypes.StringBuilder) return IrTypes.ClassRef(name);
+                    return IrTypes.Ptr(IrType.Void);
+                }
                 if (PrimTypes.IsPrim(name)) return IrTypes.Prim(name);
                 if (sym.IsEnum(name)) return IrTypes.Enum(name);
                 if (sym.IsUnion(name)) return IrTypes.Union(name);
@@ -2223,8 +2252,7 @@ internal sealed class TypeResolver(
 
         // A stamped generic instance is a machine-generated copy, so one bad type argument is
         // so we report it once and don't spam every line of the template that touches it.
-        using var instSc = diag.InstanceScope(
-            Mangler.TryGetGenericInstance(cd.Name, out _, out _) ? cd.Name : null);
+        using var instSc = diag.InstanceScope(Mangler.TryGetGenericInstance(cd.Name, out _, out _) ? cd.Name : null);
         using var instanceName = TrackInstance(cd.Name);
 
         var rawFields = new List<RawFieldBlock>();
@@ -2294,21 +2322,15 @@ internal sealed class TypeResolver(
         var ret = ResolveType(md.ReturnType);
         CheckThrowsReturn(ret, md.Throws, $"{Mangler.DisplayName(cls)}.{md.Name}", ctx, md.Span);
 
-        var pars = new List<IrParam>(md.Params.Length);
-        for (int i = 0; i < md.Params.Length; i++)
-        {
-            var p = md.Params[i];
-            pars.Add(new IrParam(p.Name, ResolveType(p.Type), p.IsRef));
-        }
+        var pars = ResolveParams(md.Params);
 
         string cname = Mangler.Method(cls, md.Name, md.Params, sym.IsOverloadedMethod(cls, md.Name));
-        var mctx = ctx.WithClass(cls).WithFunc(md.Name).WithStatic(isStatic)
-            .WithThrowsFunc(md.Throws).PushScope(isParams: true);
+        var mctx = ctx.WithClass(cls).WithFunc(md.Name).WithStatic(isStatic).WithThrowsFunc(md.Throws).PushScope(isParams: true);
         if (!isStatic) mctx.Locals.Declare("self", IrTypes.ClassRef(cls));
         foreach (var p in md.Params) mctx.Locals.Declare(p.Name, ResolveType(p.Type), p.IsRef);
         var (body, native) = ResolveBodyOrNative(md.Body, mctx, ret);
         CheckMissingReturn(body, ret, md.Throws, md.Span, $"{Mangler.DisplayName(cls)}.{md.Name}", ctx);
-        if (body != null) { CheckBodyQuality(body, ret, md.Span, ctx, md.Params, md.Span); CheckThrowsPlacement(body, mctx); }
+        CheckResolvedBody(body, ret, md.Span, ctx, md.Params, mctx);
         return new IrFunction(md.Name, cname, ret, pars, isStatic, md.IsEntry, md.Throws, lib, vis,
             cls, body, native, [..md.Annotations]);
     }
@@ -2333,19 +2355,13 @@ internal sealed class TypeResolver(
                 $"and must return '{Mangler.DisplayName(cls)}', not '{Describe(ret)}'");
 
         if ((isCmp || od.Op == "!") && ret is not IrPrimType { CName: "bool" })
-            diag.Error(Codes.TypeMismatch, ctx.File, od.Span,
-                $"operator '{od.Op}' must return 'bool', not '{Describe(ret)}'");
+            diag.Error(Codes.TypeMismatch, ctx.File, od.Span, $"operator '{od.Op}' must return 'bool', not '{Describe(ret)}'");
 
         if (isMutator && ret is not IrVoidType)
             diag.Error(Codes.TypeMismatch, ctx.File, od.Span,
                 $"operator '{od.Op}' mutates in place and must return 'void', not '{Describe(ret)}'");
 
-        var pars = new List<IrParam>(od.Params.Length);
-        for (int i = 0; i < od.Params.Length; i++)
-        {
-            var p = od.Params[i];
-            pars.Add(new IrParam(p.Name, ResolveType(p.Type), p.IsRef));
-        }
+        var pars = ResolveParams(od.Params);
 
         string cname = Mangler.Operator(cls, od.Op, od.Params, sym.IsOverloadedOperator(cls, od.Op));
         var octx = ctx.WithClass(cls).WithFunc($"op_{Mangler.OpSuffix(od.Op)}").WithStatic(isAs).PushScope(isParams: true);
@@ -2353,7 +2369,7 @@ internal sealed class TypeResolver(
         foreach (var p in od.Params) octx.Locals.Declare(p.Name, ResolveType(p.Type), p.IsRef);
         var (body, native) = ResolveBodyOrNative(od.Body, octx, ret);
         CheckMissingReturn(body, ret, false, od.Span, $"operator {od.Op} on {Mangler.DisplayName(cls)}", ctx);
-        if (body != null) { CheckBodyQuality(body, ret, od.Span, ctx, od.Params, od.Span); CheckThrowsPlacement(body, octx); }
+        CheckResolvedBody(body, ret, od.Span, ctx, od.Params, octx);
 
         return new IrOperator(od.Op, cname, ret, pars, cls, lib, vis, body, native, IsStatic: isAs);
     }
@@ -2380,12 +2396,7 @@ internal sealed class TypeResolver(
         var ret = ResolveType(fd.ReturnType);
         CheckThrowsReturn(ret, fd.Throws, fd.Name, ctx, fd.Span);
 
-        var pars = new List<IrParam>(fd.Params.Length);
-        for (int i = 0; i < fd.Params.Length; i++)
-        {
-            var p = fd.Params[i];
-            pars.Add(new IrParam(p.Name, ResolveType(p.Type), p.IsRef));
-        }
+        var pars = ResolveParams(fd.Params);
 
         string cname = (fd.Modifiers & Modifiers.Private) != 0
             ? Mangler.PrivateFreeFunc(Mangler.FileToken(ctx.File), fd.Name, fd.Params,
@@ -2395,10 +2406,23 @@ internal sealed class TypeResolver(
         foreach (var p in fd.Params) fctx.Locals.Declare(p.Name, ResolveType(p.Type), p.IsRef);
         var (body, native) = ResolveBodyOrNative(fd.Body, fctx, ret);
         CheckMissingReturn(body, ret, fd.Throws, fd.Span, fd.Name, ctx);
-        if (body != null) { CheckBodyQuality(body, ret, fd.Span, ctx, fd.Params, fd.Span); CheckThrowsPlacement(body, fctx); }
+        CheckResolvedBody(body, ret, fd.Span, ctx, fd.Params, fctx);
 
         return new IrFunction(fd.Name, cname, ret, pars, true, fd.IsEntry, fd.Throws, lib, vis,
             null, body, native, [..fd.Annotations]);
+    }
+
+    private List<IrParam> ResolveParams(Param[] ps) => [.. ps.Select(p => new IrParam(p.Name, ResolveType(p.Type), p.IsRef))];
+
+    /// <summary>
+    /// The checks every resolved function body gets: redundant returns, unused names, definite
+    /// assignment, and where throwing calls sit. A native body has none of this to check.
+    /// </summary>
+    private void CheckResolvedBody(IrBlock? body, IrType ret, TextSpan span, ResolveCtx ctx, Param[] ps, ResolveCtx bodyCtx)
+    {
+        if (body == null) return;
+        CheckBodyQuality(body, ret, span, ctx, ps, span);
+        CheckThrowsPlacement(body, bodyCtx);
     }
 
     private (IrBlock? Body, string? Native) ResolveBodyOrNative(MethodBody b, ResolveCtx ctx, IrType ret)
@@ -2502,11 +2526,10 @@ internal sealed class TypeResolver(
         string procFull = $"{ScopeBinder.NameOf(ctx.Realm)}_{pd.Name}";
         var (state, stateInit) = ResolveProcessState(pd, procFull, ctx, vis);
 
-        var threads = new List<IrThread>(pd.Threads.Length);
+        var threads = new List<IrThread>();
         var seenThreads = new HashSet<string>();
-        for (int i = 0; i < pd.Threads.Length; i++)
+        foreach (var td in pd.Threads)
         {
-            var td = pd.Threads[i];
             if (td.Mode != null)
                 diag.Error(Codes.ThreadModeNotAllowed, ctx.File, td.Span,
                     $"thread '{td.Name}' has explicit mode '{td.Mode}'; threads do not support 'foreground' or 'background' modifiers");
@@ -2544,12 +2567,7 @@ internal sealed class TypeResolver(
         foreach (var p in ef.Params) CheckType(p.Type, ctx, p.Span);
         CheckParams(ef.Params, ctx);
 
-        var pars = new List<IrParam>(ef.Params.Length);
-        for (int i = 0; i < ef.Params.Length; i++)
-        {
-            var p = ef.Params[i];
-            pars.Add(new IrParam(p.Name, ResolveType(p.Type)));
-        }
+        List<IrParam> pars = [.. ef.Params.Select(p => new IrParam(p.Name, ResolveType(p.Type)))];
 
         var fctx = ctx.WithStatic(true).PushScope(isParams: true);
         foreach (var p in ef.Params) fctx.Locals.Declare(p.Name, ResolveType(p.Type));
@@ -2560,11 +2578,34 @@ internal sealed class TypeResolver(
             false, vis, null, body, null, []);
     }
 
-    private static bool AnyUnbindableArg(List<IrExpr> args)
+    /// <summary>
+    /// True when some argument's type can't be bound to a type parameter: the Result of a throwing
+    /// call, or a type that is already an error.
+    /// </summary>
+    private static bool AnyUnbindableArg(List<IrExpr> args) => args.Any(a => a.Type is IrResultType || a.Type.IsError);
+
+    /// <summary>
+    /// Infers a generic's type arguments from the argument types at a call. Reports a parameter bound
+    /// two different ways, and returns null (after reporting) when some parameter is never bound at
+    /// all.
+    /// </summary>
+    private Dictionary<string, TypeSpec>? InferBinds(Param[] ps, string[] gparams, List<IrExpr> args,
+                                                     string display, ResolveCtx ctx, TextSpan span)
     {
-        for (int i = 0; i < args.Count; i++)
-            if (args[i].Type is IrResultType || args[i].Type.IsError) return true;
-        return false;
+        var binds = new Dictionary<string, TypeSpec>();
+        for (int i = 0; i < ps.Length; i++)
+        {
+            if (!Monomorphizer.UnifyParam(ps[i].Type, args[i].Type, gparams, binds))
+                diag.Error(Codes.ArgTypeMismatch, ctx.File, span,
+                    $"in call to generic '{display}', argument {i + 1} ('{Describe(args[i].Type)}') conflicts with an earlier binding of the same type parameter");
+        }
+
+        var missing = gparams.Where(p => !binds.ContainsKey(p)).ToList();
+        if (missing.Count == 0) return binds;
+
+        diag.Error(Codes.UndefinedType, ctx.File, span,
+            $"cannot infer type argument {string.Join(", ", missing.Select(m => $"'{m}'"))} for generic '{display}' from its arguments");
+        return null;
     }
 
     /// <summary>
@@ -2587,19 +2628,8 @@ internal sealed class TypeResolver(
 
         if (AnyUnbindableArg(args)) return new IrStaticCall(fallback, IrType.Error, args);
 
-        var binds = new Dictionary<string, TypeSpec>();
-        for (int i = 0; i < fd.Params.Length; i++)
-            if (!Monomorphizer.UnifyParam(fd.Params[i].Type, args[i].Type, fd.GenericParams, binds))
-                diag.Error(Codes.ArgTypeMismatch, ctx.File, span,
-                    $"in call to generic '{fd.Name}', argument {i + 1} ('{Describe(args[i].Type)}') conflicts with an earlier binding of the same type parameter");
-
-        var missing = fd.GenericParams.Where(p => !binds.ContainsKey(p)).ToList();
-        if (missing.Count > 0)
-        {
-            diag.Error(Codes.UndefinedType, ctx.File, span,
-                $"cannot infer type argument {string.Join(", ", missing.Select(m => $"'{m}'"))} for generic '{fd.Name}' from its arguments");
-            return new IrStaticCall(fallback, IrType.Void, args);
-        }
+        var binds = InferBinds(fd.Params, fd.GenericParams, args, fd.Name, ctx, span);
+        if (binds == null) return new IrStaticCall(fallback, IrType.Void, args);
 
         string mangled = Mangler.GenericInstance(fd.Name, [.. fd.GenericParams.Select(p => Monomorphizer.SanitizeTypeName(binds[p]))]);
         _usedFn.Add((t.File, fd.Name));
@@ -2617,8 +2647,10 @@ internal sealed class TypeResolver(
             : ResolveType(Monomorphizer.SubType(fd.ReturnType, binds));
         CoerceArgs(args, new MethodSig(fd.ReturnType, [..concParams], true, fd.Throws, false, [..fd.Annotations]), ctx, astArgs);
 
-        if (fd.Throws) { CheckThrowsHandled(ctx, span); return new IrThrowsCall(cname, ret, args); }
-        return new IrStaticCall(cname, ret, args);
+        if (!fd.Throws) return new IrStaticCall(cname, ret, args);
+
+        CheckThrowsHandled(ctx, span);
+        return new IrThrowsCall(cname, ret, args);
     }
 
     /// <summary>
@@ -2645,19 +2677,8 @@ internal sealed class TypeResolver(
 
         if (AnyUnbindableArg(args)) return FallbackCall();
 
-        var binds = new Dictionary<string, TypeSpec>();
-        for (int i = 0; i < md.Params.Length; i++)
-            if (!Monomorphizer.UnifyParam(md.Params[i].Type, args[i].Type, md.GenericParams, binds))
-                diag.Error(Codes.ArgTypeMismatch, ctx.File, span,
-                    $"in call to generic '{Mangler.DisplayName(owner)}.{md.Name}', argument {i + 1} ('{Describe(args[i].Type)}') conflicts with an earlier binding of the same type parameter");
-
-        var missing = md.GenericParams.Where(p => !binds.ContainsKey(p)).ToList();
-        if (missing.Count > 0)
-        {
-            diag.Error(Codes.UndefinedType, ctx.File, span,
-                $"cannot infer type argument {string.Join(", ", missing.Select(m => $"'{m}'"))} for generic '{Mangler.DisplayName(owner)}.{md.Name}' from its arguments");
-            return FallbackCall();
-        }
+        var binds = InferBinds(md.Params, md.GenericParams, args, $"{Mangler.DisplayName(owner)}.{md.Name}", ctx, span);
+        if (binds == null) return FallbackCall();
 
         string mangled = Mangler.GenericInstance(md.Name, [.. md.GenericParams.Select(p => Monomorphizer.SanitizeTypeName(binds[p]))]);
         string seenKey = owner + "::" + mangled;
@@ -2672,12 +2693,11 @@ internal sealed class TypeResolver(
             : ResolveType(Monomorphizer.SubType(md.ReturnType, binds));
         CoerceArgs(args, new MethodSig(md.ReturnType, [..concParams], isStatic, md.Throws, false, [..md.Annotations]), ctx, astArgs);
 
-        if (md.Throws)
-        {
-            CheckThrowsHandled(ctx, span);
-            return recv != null ? new IrThrowsInstanceCall(recv, cname, ret, args) : new IrThrowsCall(cname, ret, args);
-        }
-        return recv != null ? new IrInstanceCall(recv, cname, ret, args) : new IrStaticCall(cname, ret, args);
+        if (!md.Throws)
+            return recv != null ? new IrInstanceCall(recv, cname, ret, args) : new IrStaticCall(cname, ret, args);
+
+        CheckThrowsHandled(ctx, span);
+        return recv != null ? new IrThrowsInstanceCall(recv, cname, ret, args) : new IrThrowsCall(cname, ret, args);
     }
 
     /// <summary>
@@ -2686,43 +2706,42 @@ internal sealed class TypeResolver(
     /// </summary>
     private void DrainGenericInstances(IrModule module)
     {
-        DrainGenericInstancesCore(module);
-    }
-
-    private void DrainGenericInstancesCore(IrModule module)
-    {
-        while (_genQ.Count > 0)
+        // resolving one instance can enqueue more of either kind, so we loop until both drain
+        while (_genQ.Count > 0 || _genMthQ.Count > 0)
         {
-            var (fd, file, realm, binds, mangled, requestScope) = _genQ.Dequeue();
-            var cMap = binds.ToDictionary(kv => kv.Key, kv => Monomorphizer.CTypeOf(kv.Value));
-            var instRet = Monomorphizer.SubType(fd.ReturnType, binds);
-            if (fd.Throws) sym.RegisterThrows(instRet);
-            var inst = new FuncDecl(fd.Modifiers, fd.Annotations,
-                instRet, mangled, [],
-                [..Monomorphizer.SubParams(fd.Params, binds)], fd.IsEntry, fd.Throws,
-                Monomorphizer.SubBody(fd.Body, binds, cMap), fd.Span);
-            _scope = InstanceScope(file, requestScope);
-            var ctx = new ResolveCtx(file, realm, "", null, false, false, false, false, "", 0, new ScopeStack());
-            module.FreeFunctions.Add(ResolveFreeFunc(inst, ctx));
-        }
+            while (_genQ.Count > 0)
+            {
+                var (fd, file, realm, binds, mangled, requestScope) = _genQ.Dequeue();
+                var cMap = binds.ToDictionary(kv => kv.Key, kv => Monomorphizer.CTypeOf(kv.Value));
+                var instRet = Monomorphizer.SubType(fd.ReturnType, binds);
+                if (fd.Throws) sym.RegisterThrows(instRet);
+                var inst = new FuncDecl(fd.Modifiers, fd.Annotations,
+                    instRet, mangled, [],
+                    [..Monomorphizer.SubParams(fd.Params, binds)], fd.IsEntry, fd.Throws,
+                    Monomorphizer.SubBody(fd.Body, binds, cMap), fd.Span);
+                _scope = InstanceScope(file, requestScope);
+                var ctx = new ResolveCtx(file, realm, "", null, false, false, false, false, "", 0, new ScopeStack());
+                module.FreeFunctions.Add(ResolveFreeFunc(inst, ctx));
+            }
 
-        while (_genMthQ.Count > 0)
-        {
-            var (md, owner, file, realm, binds, mangled, requestScope) = _genMthQ.Dequeue();
-            var cMap = binds.ToDictionary(kv => kv.Key, kv => Monomorphizer.CTypeOf(kv.Value));
-            var instMethodRet = Monomorphizer.SubType(md.ReturnType, binds);
-            if (md.Throws) sym.RegisterThrows(instMethodRet);
-            var inst = new MethodDecl(md.Modifiers, md.Annotations,
-                instMethodRet, mangled, [],
-                [..Monomorphizer.SubParams(md.Params, binds)], md.IsEntry, md.Throws,
-                Monomorphizer.SubBody(md.Body, binds, cMap), md.Span);
-            _scope = InstanceScope(file, requestScope);
-            bool isModule = sym.Modules.Contains(owner);
-            var ctx = new ResolveCtx(file, realm, "", null, false, false, false, false, "", 0, new ScopeStack());
-            var lib = realm == Realm.None;
-            var fn = ResolveMethod(owner, inst, ctx.WithClass(owner), lib, VisOf(realm), isModule);
-            var cls = module.Classes.Find(c => c.Name == owner);
-            cls?.Methods.Add(fn);
+            while (_genMthQ.Count > 0)
+            {
+                var (md, owner, file, realm, binds, mangled, requestScope) = _genMthQ.Dequeue();
+                var cMap = binds.ToDictionary(kv => kv.Key, kv => Monomorphizer.CTypeOf(kv.Value));
+                var instMethodRet = Monomorphizer.SubType(md.ReturnType, binds);
+                if (md.Throws) sym.RegisterThrows(instMethodRet);
+                var inst = new MethodDecl(md.Modifiers, md.Annotations,
+                    instMethodRet, mangled, [],
+                    [..Monomorphizer.SubParams(md.Params, binds)], md.IsEntry, md.Throws,
+                    Monomorphizer.SubBody(md.Body, binds, cMap), md.Span);
+                _scope = InstanceScope(file, requestScope);
+                bool isModule = sym.Modules.Contains(owner);
+                var ctx = new ResolveCtx(file, realm, "", null, false, false, false, false, "", 0, new ScopeStack());
+                var lib = realm == Realm.None;
+                var fn = ResolveMethod(owner, inst, ctx.WithClass(owner), lib, VisOf(realm), isModule);
+                var cls = module.Classes.Find(c => c.Name == owner);
+                cls?.Methods.Add(fn);
+            }
         }
     }
 
@@ -2745,17 +2764,17 @@ internal sealed class TypeResolver(
         if (!IsManagedRef(a.Type))
             return isRetain ? a : new IrCast(IrType.Void, a);
 
-        string cname = a.Type is IrUnionType ut
-            ? isRetain ? Mangler.UnionRetain(ut.Name) : Mangler.UnionRelease(ut.Name)
-            : fsym.CName;
+        string cname = fsym.CName;
+        if (a.Type is IrUnionType ut)
+            cname = isRetain ? Mangler.UnionRetain(ut.Name) : Mangler.UnionRelease(ut.Name);
 
         return new IrStaticCall(cname, isRetain ? a.Type : IrType.Void, [a]);
     }
 
     /// <summary>
     /// Reports the two ways a union comparison can mean something other than "these hold the same
-    /// value" - worth saying only because the comparison is generated. Reported at the comparison, so
-    /// a union nobody compares stays silent.
+    /// value", worth saying only because the comparison is generated. Reported at the comparison, so a
+    /// union nobody compares stays silent.
     /// </summary>
     private void WarnOnUnionComparison(string unionName, ResolveCtx ctx, TextSpan span)
     {
@@ -2776,8 +2795,7 @@ internal sealed class TypeResolver(
                 $"comparing '{unionName}' compares {Describe(imprecise)} with floating-point '=='",
                 ["values produced by different arithmetic rarely compare equal; compare with a tolerance instead"]);
 
-        static string Describe(List<string> fields) =>
-            fields.Count == 1
+        static string Describe(List<string> fields) => fields.Count == 1
                 ? $"variant field {fields[0]}"
                 : $"variant fields {string.Join(", ", fields.Take(3))}" +
                   (fields.Count > 3 ? $" and {fields.Count - 3} more" : "");
@@ -2793,7 +2811,12 @@ internal sealed class TypeResolver(
         List<string> identity, List<string> imprecise)
     {
         if (!visiting.Add(unionName)) return;
-        if (sym.UnionDef(unionName) is not { } variants) { visiting.Remove(unionName); return; }
+        var variants = sym.UnionDef(unionName);
+        if (variants == null)
+        {
+            visiting.Remove(unionName);
+            return;
+        }
 
         foreach (var v in variants)
         {
@@ -2813,8 +2836,7 @@ internal sealed class TypeResolver(
                     break;
 
                 case IrUnionType nested:
-                    CollectComparisonHazards(
-                        nested.Name, $"{qualifier}{nested.Name}.", visiting, identity, imprecise);
+                    CollectComparisonHazards(nested.Name, $"{qualifier}{nested.Name}.", visiting, identity, imprecise);
                     break;
 
                 case IrClassRef cr when sym.IsClass(cr.ClassName) && !sym.Modules.Contains(cr.ClassName):
@@ -2854,28 +2876,30 @@ internal sealed class TypeResolver(
     private bool IsManagedUnion(string name, HashSet<string> visiting)
     {
         if (_unionCache.TryGetValue(name, out bool cached)) return cached;
-        if (!visiting.Add(name)) { _cycleCut = true; return false; }
+        if (!visiting.Add(name))
+        {
+            _cycleCut = true;
+            return false;
+        }
 
         bool outerCut = _cycleCut;
         _cycleCut = false;
         bool managed = false;
-
-        if (sym.UnionDef(name) is { } variants)
-            foreach (var v in variants)
+        foreach (var v in sym.UnionDef(name) ?? [])
+        {
+            foreach (var f in v.Fields)
             {
-                foreach (var f in v.Fields)
-                {
-                    if (f.Type is not NamedSpec ns) continue;
-                    string fieldName = ns.Mangled;
-                    if (sym.IsUnion(fieldName) ? IsManagedUnion(fieldName, visiting)
-                                               : sym.IsClass(fieldName) && !sym.Modules.Contains(fieldName))
-                    {
-                        managed = true;
-                        break;
-                    }
-                }
+                if (f.Type is not NamedSpec ns) continue;
+
+                string fieldName = ns.Mangled;
+                if (sym.IsUnion(fieldName))
+                    managed = IsManagedUnion(fieldName, visiting);
+                else
+                    managed = sym.IsClass(fieldName) && !sym.Modules.Contains(fieldName);
                 if (managed) break;
             }
+            if (managed) break;
+        }
 
         visiting.Remove(name);
         if (!_cycleCut) _unionCache[name] = managed;
@@ -2897,8 +2921,7 @@ internal sealed class TypeResolver(
         foreach (var m in ed.Members)
         {
             if (!seen.Add(m.Name))
-                diag.Error(Codes.DuplicateName, ctx.File, m.Span,
-                    $"enum '{ed.Name}' already declares a member '{m.Name}'");
+                diag.Error(Codes.DuplicateName, ctx.File, m.Span, $"enum '{ed.Name}' already declares a member '{m.Name}'");
             string? cval = null;
             if (m.Value != null)
             {
@@ -2933,7 +2956,7 @@ internal sealed class TypeResolver(
         switch (e)
         {
             case IntLitExpr il:
-                return TryParseIntLit(il.Value.AsSpan(), out v, out _, out _);
+                return TryParseIntLit(il.Value, out v, out _, out _);
             case CharLitExpr cl:
                 v = cl.Value;
                 return true;
@@ -2960,8 +2983,14 @@ internal sealed class TypeResolver(
                     case BinOp.Add: v = l + r; return true;
                     case BinOp.Sub: v = l - r; return true;
                     case BinOp.Mul: v = l * r; return true;
-                    case BinOp.Div: if (r == 0) return false; v = l / r; return true;
-                    case BinOp.Mod: if (r == 0) return false; v = l % r; return true;
+                    case BinOp.Div:
+                        if (r == 0) return false;
+                        v = l / r;
+                        return true;
+                    case BinOp.Mod:
+                        if (r == 0) return false;
+                        v = l % r;
+                        return true;
                     case BinOp.Shl: v = l << (int)(r & 63); return true;
                     case BinOp.Shr: v = l >> (int)(r & 63); return true;
                     case BinOp.BitAnd: v = l & r; return true;
@@ -2977,25 +3006,30 @@ internal sealed class TypeResolver(
 
     /// <summary>
     /// True if union <paramref name="from"/> stores <paramref name="target"/> by value, directly or
-    /// through other unions - a pointer is a fixed-size field and breaks the cycle. <paramref
+    /// through other unions. A pointer is a fixed-size field and breaks the cycle. <paramref
     /// name="visited"/> stops an already-cyclic graph looping forever.
     /// </summary>
     private bool UnionContains(string from, string target, HashSet<string> visited)
     {
         if (from == target) return true;
         if (!visited.Add(from)) return false;
-        if (sym.UnionDef(from) is not { } variants) return false;
+        var variants = sym.UnionDef(from);
+        if (variants == null) return false;
+
         foreach (var v in variants)
+        {
             foreach (var f in v.Fields)
+            {
                 if (f.Type is NamedSpec ns && UnionContains(ns.Mangled, target, visited))
                     return true;
+            }
+        }
         return false;
     }
 
     private IrUnion ResolveUnion(UnionDecl ud, ResolveCtx ctx)
     {
-        using var instSc = diag.InstanceScope(
-            Mangler.TryGetGenericInstance(ud.Name, out _, out _) ? ud.Name : null);
+        using var instSc = diag.InstanceScope(Mangler.TryGetGenericInstance(ud.Name, out _, out _) ? ud.Name : null);
         using var instanceName = TrackInstance(ud.Name);
 
         if (ud.Variants.Length == 0)
@@ -3008,8 +3042,7 @@ internal sealed class TypeResolver(
         foreach (var v in ud.Variants)
         {
             if (!seen.Add(v.Name))
-                diag.Error(Codes.DuplicateName, ctx.File, v.Span,
-                    $"union '{ud.Name}' already declares a variant '{v.Name}'");
+                diag.Error(Codes.DuplicateName, ctx.File, v.Span, $"union '{ud.Name}' already declares a variant '{v.Name}'");
             var fields = new List<IrParam>();
             var seenFields = new HashSet<string>();
             foreach (var f in v.Fields)
@@ -3021,8 +3054,7 @@ internal sealed class TypeResolver(
                         $"union variant field '{f.Name}' has type '{Describe(ft)}', which is a module",
                         ["a module is a namespace for functions, not a value; it cannot be stored"]);
                 if (!seenFields.Add(f.Name))
-                    diag.Error(Codes.DuplicateName, ctx.File, f.Span,
-                        $"variant '{v.Name}' already declares a field '{f.Name}'");
+                    diag.Error(Codes.DuplicateName, ctx.File, f.Span, $"variant '{v.Name}' already declares a field '{f.Name}'");
                 if (f.Type is NamedSpec ns && UnionContains(ns.Mangled, ud.Name, []))
                     diag.Error(Codes.TypeMismatch, ctx.File, f.Span,
                         ns.Mangled == ud.Name
@@ -3051,12 +3083,16 @@ internal sealed class TypeResolver(
         var inner = ctx.PushScope();
         var stmts = new List<IrStmt>();
         foreach (var s in b.Stmts) stmts.Add(ResolveStmt(s, inner, retType));
+
+        // one warning per block is plenty - I stop at the first dead statement
         for (int i = 1; i < stmts.Count; i++)
+        {
             if (DefinitelyReturns(stmts[i - 1]) || stmts[i - 1] is IrBreak or IrContinue)
             {
                 diag.Warn(Codes.UnreachableCode, ctx.File, stmts[i].Span, "unreachable code");
                 break;
             }
+        }
         return new IrBlock(stmts) { Span = b.Span };
     }
 
@@ -3098,7 +3134,7 @@ internal sealed class TypeResolver(
                 }
                 ForbidThrowsInAssignForm(value, $"a '{asgn.Op.Sym()}' compound assignment", ctx);
                 string baseOp = asgn.Op.BaseOp()!.Value.Sym();
-                string? lhsClass = ClassNameOf(target.Type);
+                string? lhsClass = DirectClassNameOf(target.Type);
                 if (lhsClass != null && sym.LookupOperator(lhsClass, baseOp, 1) is { } opSym)
                 {
                     CheckOperatorAccess(lhsClass, baseOp, ctx, asgn.Span);
@@ -3143,8 +3179,7 @@ internal sealed class TypeResolver(
                 if (rs.Value == null)
                 {
                     if (retType is not IrVoidType && retType is not IrResultType)
-                        diag.Error(Codes.ReturnTypeMismatch, ctx.File, rs.Span,
-                            $"function must return '{Describe(retType)}'");
+                        diag.Error(Codes.ReturnTypeMismatch, ctx.File, rs.Span, $"function must return '{Describe(retType)}'");
                     return new IrReturn(null);
                 }
                 var retCtx = retType is IrResultType rrt
@@ -3187,11 +3222,8 @@ internal sealed class TypeResolver(
             case UnsafeBlock ub:
             {
                 var uctx = ctx.WithUnsafe(true).PushScope();
-                var stmts = new List<IrStmt>(ub.Stmts.Length);
-                for (int i = 0; i < ub.Stmts.Length; i++)
-                {
-                    stmts.Add(ResolveStmt(ub.Stmts[i], uctx, retType));
-                }
+                var stmts = new List<IrStmt>();
+                foreach (var st in ub.Stmts) stmts.Add(ResolveStmt(st, uctx, retType));
                 var body = new IrBlock(stmts) { Span = ub.Span };
                 WarnUnsafeManagedTemporary(body, ctx);
                 return new IrUnsafeBlock(body);
@@ -3281,8 +3313,7 @@ internal sealed class TypeResolver(
                     diag.Error(Codes.DiagInRelease, ctx.File, s.Span,
                         "'panic' is not allowed in a release build", ["remove it before shipping"]);
                 if (ctx.Realm != Realm.Kernel)
-                    diag.Error(Codes.PanicOutsideKernel, ctx.File, s.Span,
-                        "'panic' is only valid in the kernel realm");
+                    diag.Error(Codes.PanicOutsideKernel, ctx.File, s.Span, "'panic' is only valid in the kernel realm");
                 return new IrPanic(p.Raw) { Span = s.Span };
 
             default:
@@ -3353,9 +3384,10 @@ internal sealed class TypeResolver(
         }
         else
         {
-            string why = collClass == null ? "" :
-                !lengthOk && !getOk ? " (no 'Length() -> int' or 'Get(int)' method)" :
-                !lengthOk ? " (no 'Length() -> int' method)" : " (no 'Get(int)' method)";
+            string why = "";
+            if (collClass != null && !lengthOk && !getOk) why = " (no 'Length() -> int' or 'Get(int)' method)";
+            else if (collClass != null && !lengthOk) why = " (no 'Length() -> int' method)";
+            else if (collClass != null) why = " (no 'Get(int)' method)";
             diag.Error(Codes.NotIterable, ctx.File, fi.Collection.Span,
                 $"'{Describe(collection.Type)}' is not iterable with 'for..in'{why}");
             elemType = IrType.Int;
@@ -3380,20 +3412,14 @@ internal sealed class TypeResolver(
         var seenLabels = new HashSet<string>();
         foreach (var c in sw.Cases)
         {
-            var labels = new List<IrExpr>(c.Labels.Length);
-            for (int i = 0; i < c.Labels.Length; i++)
+            List<IrExpr> labels = [.. c.Labels.Select(l => ResolveExpr(l, ctx))];
+            foreach (var lbl in labels)
             {
-                labels.Add(ResolveExpr(c.Labels[i], ctx));
-            }
-            for (int i = 0; i < labels.Count; i++)
-            {
-                var lbl = labels[i];
                 if (!ComparableEq(scrut, lbl))
                     diag.Error(Codes.TypeMismatch, ctx.File, lbl.Span,
                         $"case label of type '{Describe(lbl.Type)}' is not comparable to the switch value '{Describe(scrut.Type)}'");
                 if (ConstLabelKey(lbl) is { } key && !seenLabels.Add(key))
-                    diag.Error(Codes.DuplicateName, ctx.File, lbl.Span,
-                        "this 'case' value is already handled by an earlier arm");
+                    diag.Error(Codes.DuplicateName, ctx.File, lbl.Span, "this 'case' value is already handled by an earlier arm");
             }
             cases.Add(new IrSwitchCase(labels, ResolveBlock(c.Body, ctx, retType)));
         }
@@ -3430,11 +3456,10 @@ internal sealed class TypeResolver(
             if (!scrut.Type.IsError)
                 diag.Error(Codes.TypeMismatch, ctx.File, ms.Scrutinee.Span,
                     $"'match' requires a union value, got '{Describe(scrut.Type)}'");
-            var fallbackCases = new List<IrMatchCase>(ms.Cases.Length);
-            for (int i = 0; i < ms.Cases.Length; i++)
-            {
-                fallbackCases.Add(new IrMatchCase(0, [], ResolveBlock(ms.Cases[i].Body, ctx, retType)));
-            }
+            // we still resolve the arms so their own errors show up
+            var fallbackCases = new List<IrMatchCase>();
+            foreach (var c in ms.Cases)
+                fallbackCases.Add(new IrMatchCase(0, [], ResolveBlock(c.Body, ctx, retType)));
             return new IrMatch(scrut, IrTypes.Union("?"), fallbackCases,
                 ms.Default == null ? null : ResolveBlock(ms.Default, ctx, retType));
         }
@@ -3475,11 +3500,7 @@ internal sealed class TypeResolver(
                 ["remove the 'default' so a new variant becomes a compile error instead of silently falling through"]);
         if (def == null && covered.Count < variants.Count)
         {
-            var missingList = new List<string>();
-            for (int i = 0; i < variants.Count; i++)
-            {
-                if (!covered.Contains(i)) missingList.Add(variants[i].Name);
-            }
+            var missingList = variants.Where((_, i) => !covered.Contains(i)).Select(v => v.Name);
             diag.Error(Codes.NonExhaustiveMatch, ctx.File, ms.Span,
                 $"'match' on '{ut.Name}' is not exhaustive; missing variant(s): {string.Join(", ", missingList)} (add a 'default' case or handle them all)");
         }
@@ -3564,8 +3585,7 @@ internal sealed class TypeResolver(
                 CheckAssign(init, type, $"'{ls.Name}'", ctx, Codes.TypeMismatch);
         }
 
-        else if (init?.Type is IrResultType irt && ls.Type != null
-                 && !Assignable(new IrVar(ls.Name, irt.Inner), type))
+        else if (init?.Type is IrResultType irt && ls.Type != null && !Assignable(new IrVar(ls.Name, irt.Inner), type))
             diag.Error(Codes.TypeMismatch, ctx.File, init.Span,
                 $"this throwing call produces '{Describe(irt.Inner)}', which cannot initialize '{ls.Name}' of type '{Describe(type)}'");
 
@@ -3624,9 +3644,8 @@ internal sealed class TypeResolver(
                     "a scope qualifier is only meaningful inside a realm or process");
                 return Poison(e.Span);
             case IntLitExpr il:
-                if (!TryParseIntLit(il.Value.AsSpan(), out var ival, out var ity, out var ictext))
-                    diag.Error(Codes.TypeMismatch, ctx.File, e.Span,
-                        $"integer literal '{il.Value}' does not fit in 64 bits");
+                if (!TryParseIntLit(il.Value, out var ival, out var ity, out var ictext))
+                    diag.Error(Codes.TypeMismatch, ctx.File, e.Span, $"integer literal '{il.Value}' does not fit in 64 bits");
                 return new IrLitInt(ival, ity, ictext);
             case CharLitExpr cl: return new IrLitChar(cl.Value);
             case FloatLitExpr fl: return new IrLitFloat(fl.Value, FloatLitType(fl.Value));
@@ -3642,7 +3661,7 @@ internal sealed class TypeResolver(
                 var inner = ResolveExpr(ce.Value, ctx);
                 var to = ResolveType(ce.TargetType);
 
-                if (inner.Type != to && ClassNameOf(to) is { } destCls
+                if (inner.Type != to && DirectClassNameOf(to) is { } destCls
                     && FindAsOperator(destCls, inner.Type) is { } asOp)
                 {
                     CheckOperatorAccess(destCls, "as", ctx, ce.Span);
@@ -3655,7 +3674,7 @@ internal sealed class TypeResolver(
             {
                 var opnd = ResolveExpr(pf.Operand, ctx);
 
-                if (ClassNameOf(opnd.Type) is { } pfCls && sym.LookupOperator(pfCls, pf.Op.Sym(), 0) is { } pfOp)
+                if (DirectClassNameOf(opnd.Type) is { } pfCls && sym.LookupOperator(pfCls, pf.Op.Sym(), 0) is { } pfOp)
                 {
                     CheckOperatorAccess(pfCls, pf.Op.Sym(), ctx, pf.Span);
                     return new IrStaticCall(pfOp.CName, IrType.Void, [opnd]) { Span = pf.Span };
@@ -3736,11 +3755,7 @@ internal sealed class TypeResolver(
             }
             case InterpStrExpr istr:
             {
-                var parts = new List<IrExpr>(istr.Parts.Length);
-                for (int i = 0; i < istr.Parts.Length; i++)
-                {
-                    parts.Add(EnsureString(ResolveExpr(istr.Parts[i], ctx), ctx));
-                }
+                List<IrExpr> parts = [.. istr.Parts.Select(p => EnsureString(ResolveExpr(p, ctx), ctx))];
                 return parts.Count == 0 ? new IrLitString("\"\"") { Span = istr.Span } : new IrInterp(parts);
             }
             default:
@@ -3752,15 +3767,14 @@ internal sealed class TypeResolver(
     {
         var operand = ResolveExpr(un.Operand, ctx);
         if (operand.Type.IsError) return Poison(un.Span);
-        if (ClassNameOf(operand.Type) is { } opCls && sym.LookupOperator(opCls, un.Op.Sym(), 0) is { } uop)
+        if (DirectClassNameOf(operand.Type) is { } opCls && sym.LookupOperator(opCls, un.Op.Sym(), 0) is { } uop)
         {
             CheckOperatorAccess(opCls, un.Op.Sym(), ctx, un.Span);
             return new IrStaticCall(uop.CName, ResolveType(uop.Type), [operand]);
         }
 
         if (un.Op == UnOp.Not && operand.Type is not IrPrimType { CName: "bool" })
-            diag.Error(Codes.TypeMismatch, ctx.File, un.Span,
-                $"operator '!' requires 'bool', got '{Describe(operand.Type)}'");
+            diag.Error(Codes.TypeMismatch, ctx.File, un.Span, $"operator '!' requires 'bool', got '{Describe(operand.Type)}'");
         else if (un.Op == UnOp.Neg && !IsArith(operand.Type))
             diag.Error(Codes.TypeMismatch, ctx.File, un.Span,
                 $"unary '-' requires a numeric operand, got '{Describe(operand.Type)}'");
@@ -3802,8 +3816,7 @@ internal sealed class TypeResolver(
             string stringClass = sym.Builtins.GetValueOrDefault(BuiltinTypes.String, BuiltinTypes.String);
             var sop = sym.LookupOperator(stringClass, "+");
             if (sop == null)
-                diag.Error(Codes.MissingIntrinsic, ctx.File, be.Span,
-                    "String defines no '+' operator for concatenation");
+                diag.Error(Codes.MissingIntrinsic, ctx.File, be.Span, "String defines no '+' operator for concatenation");
             string cn = sop?.CName ?? Mangler.Operator(stringClass, "+", [], false);
             return new IrStaticCall(cn, IrType.String, [EnsureString(left, ctx), EnsureString(right, ctx)]);
         }
@@ -3816,7 +3829,7 @@ internal sealed class TypeResolver(
             return new IrBinOp(be.Op, left, right, IrType.Bool);
         }
 
-        string? lhsClass = ClassNameOf(left.Type);
+        string? lhsClass = DirectClassNameOf(left.Type);
         if (lhsClass != null && sym.LookupOperator(lhsClass, be.Op.Sym(), 1) is { } op)
         {
             CheckOperatorAccess(lhsClass, be.Op.Sym(), ctx, be.Span);
@@ -3848,8 +3861,7 @@ internal sealed class TypeResolver(
             return new IrBinOp(be.Op, left, right, IrType.Bool);
         }
 
-        if (be.Op is BinOp.Eq or BinOp.Ne
-            && left.Type is IrUnionType lu && right.Type is IrUnionType ru && lu.Name == ru.Name)
+        if (be.Op is BinOp.Eq or BinOp.Ne && left.Type is IrUnionType lu && right.Type is IrUnionType ru && lu.Name == ru.Name)
         {
             WarnOnUnionComparison(lu.Name, ctx, be.Span);
             IrExpr call = new IrStaticCall(Mangler.UnionEq(lu.Name), IrType.Bool, [left, right]) { Span = be.Span };
@@ -3893,8 +3905,7 @@ internal sealed class TypeResolver(
             diag.Error(Codes.TypeMismatch, ctx.File, be.Span,
                 $"operator '{be.Op.Sym()}' cannot be applied to '{Describe(left.Type)}' and '{Describe(right.Type)}'");
 
-        if (be.Op == BinOp.Mod && IsArith(left.Type) && IsArith(right.Type)
-            && !(IsInteger(left.Type) && IsInteger(right.Type)))
+        if (be.Op == BinOp.Mod && IsArith(left.Type) && IsArith(right.Type) && !(IsInteger(left.Type) && IsInteger(right.Type)))
             diag.Error(Codes.TypeMismatch, ctx.File, be.Span,
                 $"operator '%' requires integer operands, got '{Describe(left.Type)}' and '{Describe(right.Type)}'",
                 ["for a floating-point remainder, call the library's Math function instead"]);
@@ -3930,7 +3941,7 @@ internal sealed class TypeResolver(
     private void CheckShiftCount(BinOp op, IrType shifted, IrExpr count, ResolveCtx ctx, TextSpan span)
     {
         if (op is not (BinOp.Shl or BinOp.Shr)) return;
-        if (LiteralValue(count) is not { } n) return;
+        if (LiteralValue(count) is not long n) return;
         if (shifted is not IrPrimType p) return;
         int bits = PrimTypes.IntBits(p.CName);
         if (bits <= 0 || (n >= 0 && n < bits)) return;
@@ -3985,18 +3996,23 @@ internal sealed class TypeResolver(
             [.. hints]);
     }
 
-    private static bool TryParseIntLit(ReadOnlySpan<char> raw, out long v, out IrType type, out string? ctext)
+    private static bool TryParseIntLit(string raw, out long v, out IrType type, out string? ctext)
     {
-        v = 0; type = IrType.Int; ctext = null;
+        v = 0;
+        type = IrType.Int;
+        ctext = null;
 
+        // peel the u/U/l/L suffix off the end, in any order
         int end = raw.Length;
-        bool hasU = false; int lCount = 0;
+        bool hasU = false;
+        int lCount = 0;
         while (end > 0 && raw[end - 1] is 'u' or 'U' or 'l' or 'L')
         {
-            if (raw[end - 1] is 'u' or 'U') hasU = true; else lCount++;
+            if (raw[end - 1] is 'u' or 'U') hasU = true;
+            else lCount++;
             end--;
         }
-        ReadOnlySpan<char> core = raw[..end];
+        string core = raw[..end];
         bool hasSuffix = end < raw.Length;
         bool isHex = core.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
 
@@ -4013,30 +4029,26 @@ internal sealed class TypeResolver(
         v = unchecked((long)mag);
 
         bool isLong = lCount >= 1;
-        type =
-            hasU && isLong       ? IrTypes.Prim("uint64") :
+        type = hasU && isLong       ? IrTypes.Prim("uint64") :
             isLong               ? IrType.Long :
             hasU                 ? (mag <= uint.MaxValue ? IrTypes.Prim("uint") : IrTypes.Prim("uint64")) :
             mag <= int.MaxValue  ? IrType.Int :
             mag <= long.MaxValue ? IrType.Long :
                                    IrTypes.Prim("uint64");
 
-        ctext =
-            isHex || hasSuffix                     ? raw.ToString() :
+        ctext = isHex || hasSuffix ? raw :
             type is IrPrimType { CName: "uint64" } ? mag.ToString(ci) + "ULL" :
                                                      null;
         return true;
     }
 
-    private static IrPrimType FloatLitType(string raw)
-    {
-        return raw.Length > 0 && raw[^1] is 'f' or 'F' ? IrType.Float : IrType.Double;
-    }
+    private static IrPrimType FloatLitType(string raw) =>
+        raw.Length > 0 && raw[^1] is 'f' or 'F' ? IrType.Float : IrType.Double;
 
     /// <summary>
     /// Infers a field's type from its initializer. Fields register their type before any body is
-    /// resolved, so this is limited to literals, optionally under a unary minus - the only
-    /// initializers knowable without resolving expressions.
+    /// resolved, so this is limited to literals, optionally under a unary minus: the only initializers
+    /// knowable without resolving expressions.
     /// </summary>
     internal static TypeSpec? InferFieldTypeSpec(Expr? init)
     {
@@ -4059,9 +4071,9 @@ internal sealed class TypeResolver(
     private IrExpr ResolveIdent(IdentExpr ie, ResolveCtx ctx)
     {
         string name = ie.Name;
-        if (name == "true")  return new IrLitBool(true);
+        if (name == "true") return new IrLitBool(true);
         if (name == "false") return new IrLitBool(false);
-        if (name == "null")  return new IrLitNull(IrType.Void);
+        if (name == "null") return new IrLitNull(IrType.Void);
 
         if (name == "self")
         {
@@ -4095,8 +4107,7 @@ internal sealed class TypeResolver(
             }
             if (fsym.Sig!.IsEntry)
             {
-                diag.Error(Codes.CallToEntry, ctx.File, ie.Span,
-                    $"'{name}' is an entry point and cannot be used as a value");
+                diag.Error(Codes.CallToEntry, ctx.File, ie.Span, $"'{name}' is an entry point and cannot be used as a value");
                 return Poison(ie.Span);
             }
             if (fsym.Sig.IsThrows)
@@ -4112,23 +4123,23 @@ internal sealed class TypeResolver(
                     "(func(...) -> R types cannot express which parameters are 'ref')");
                 return new IrVar(name, IrType.Int);
             }
-            var ps = new List<IrType>(fsym.Sig.Params.Count);
-            for (int i = 0; i < fsym.Sig.Params.Count; i++)
-            {
-                ps.Add(ResolveType(fsym.Sig.Params[i].Type));
-            }
+            List<IrType> ps = [.. fsym.Sig.Params.Select(p => ResolveType(p.Type))];
             return new IrFuncRef(fsym.CName, FnPtr(ResolveType(fsym.Sig.ReturnType), ps));
         }
 
-        string? msg =
-            sym.IsField(ctx.CurClass, name)
-                ? ctx.InStatic
-                    ? $"'{name}' is an instance field and cannot be used in a static context"
-                    : $"'{name}' is a field; write 'self.{name}'"
-                : sym.IsClass(name)
-                    ? $"'{Mangler.DisplayName(name)}' is not in scope; import its module"
-                    : ReportNotVisible("name", name, ctx.File, ie.Span) ? null
-                    : $"'{name}' is not defined";
+        // nothing by that name, so we try to guess the closest match for a helpful hint
+        string? msg;
+        if (sym.IsField(ctx.CurClass, name))
+            msg = ctx.InStatic
+                ? $"'{name}' is an instance field and cannot be used in a static context"
+                : $"'{name}' is a field; write 'self.{name}'";
+        else if (sym.IsClass(name))
+            msg = $"'{Mangler.DisplayName(name)}' is not in scope; import its module";
+        else if (ReportNotVisible("name", name, ctx.File, ie.Span))
+            msg = null;   // already reported, more precisely
+        else
+            msg = $"'{name}' is not defined";
+
         if (msg != null) diag.Error(Codes.UndefinedVariable, ctx.File, ie.Span, msg);
         return new IrVar(name, IrType.Error);
     }
@@ -4139,8 +4150,7 @@ internal sealed class TypeResolver(
         if (ma.Object is IdentExpr eid && sym.IsEnum(eid.Name) && ctx.Locals.Lookup(eid.Name) == null)
         {
             if (!sym.IsEnumMember(eid.Name, ma.Member))
-                diag.Error(Codes.UndefinedVariable, ctx.File, ma.Span,
-                    $"enum '{eid.Name}' has no member '{ma.Member}'");
+                diag.Error(Codes.UndefinedVariable, ctx.File, ma.Span, $"enum '{eid.Name}' has no member '{ma.Member}'");
             return new IrEnumConst(eid.Name, ma.Member) { Span = ma.Span };
         }
 
@@ -4153,8 +4163,7 @@ internal sealed class TypeResolver(
                     $"'{uid.Name}.{ma.Member}' is a union variant, not a field",
                     [$"construct it by calling it: '{uid.Name}.{ma.Member}()'"]);
             else
-                diag.Error(Codes.UndefinedVariable, ctx.File, ma.Span,
-                    $"union '{uid.Name}' has no variant '{ma.Member}'");
+                diag.Error(Codes.UndefinedVariable, ctx.File, ma.Span, $"union '{uid.Name}' has no variant '{ma.Member}'");
 
             return new IrUnionConstruct(IrTypes.Union(uid.Name), 0, []) { Span = ma.Span };
         }
@@ -4221,15 +4230,11 @@ internal sealed class TypeResolver(
     /// </summary>
     private IrExpr ResolveCall(CallExpr ce, ResolveCtx ctx)
     {
+        // the arguments are plain sub-expressions: no catch dispensation, no expected type
         var argCtx = ctx.CatchWrapped || ctx.Expected != null
             ? ctx with { CatchWrapped = false, Expected = null }
             : ctx;
-        var args = new List<IrExpr>(ce.Args.Length);
-        for (int i = 0; i < ce.Args.Length; i++)
-        {
-            var a = ce.Args[i];
-            args.Add(ResolveExpr(a is RefArgExpr ra ? ra.Target : a, argCtx));
-        }
+        var args = ResolveArgs(ce.Args, argCtx);
 
         if (ce.Callee is MemberAccessExpr { Object: GenericTypeRefExpr gt } gma
             && Mangler.IsGenericTemplate(gt.Name)
@@ -4251,16 +4256,20 @@ internal sealed class TypeResolver(
         // member access call: obj.Method(args) or ClassName.StaticMethod(args)
         if (ce.Callee is MemberAccessExpr ma)
         {
+            // a bare name that no local shadows can be a union, a class, or a file
             string objName = ma.Object is IdentExpr oid ? oid.Name : "";
+            bool bareName = objName != "" && ctx.Locals.Lookup(objName) == null;
 
-            if (!string.IsNullOrEmpty(objName) && sym.IsUnion(objName) && ctx.Locals.Lookup(objName) == null)
+            if (bareName && sym.IsUnion(objName))
                 return ResolveUnionConstruct(objName, ma.Member, args, ctx, ce.Span);
 
-            if (!string.IsNullOrEmpty(objName) && ctx.Locals.Lookup(objName) == null
-                && ResolveGenericUnionConstruct(objName, ma.Member, args, ctx, ce.Span) is { } gu)
-                return gu;
+            if (bareName)
+            {
+                var gu = ResolveGenericUnionConstruct(objName, ma.Member, args, ctx, ce.Span);
+                if (gu != null) return gu;
+            }
 
-            if (!string.IsNullOrEmpty(objName) && ClassInScope(objName) && ctx.Locals.Lookup(objName) == null)
+            if (bareName && ClassInScope(objName))
             {
                 if (_mthTmpls.TryGetValue(new MemberKey(objName, ma.Member), out var mtmpl))
                 {
@@ -4291,9 +4300,11 @@ internal sealed class TypeResolver(
                     Mangler.Method(objName, ma.Member, [], false), null, ctx, ce);
             }
 
-            if (!string.IsNullOrEmpty(objName) && ctx.Locals.Lookup(objName) == null && !ClassInScope(objName)
-                && TryResolveFileNamespacedCall(objName, ma.Member, args, ctx, ce) is { } nsCall)
-                return nsCall;
+            if (bareName && !ClassInScope(objName))
+            {
+                var nsCall = TryResolveFileNamespacedCall(objName, ma.Member, args, ctx, ce);
+                if (nsCall != null) return nsCall;
+            }
 
             var recv = ResolveExpr(ma.Object, ctx);
             string? cls = ClassNameOf(recv.Type);
@@ -4335,12 +4346,11 @@ internal sealed class TypeResolver(
                     Mangler.Method(cls, ma.Member, [], false), recv, ctx, ce);
             }
             if (recv.Type.IsError) return Poison(ce.Span);
-            diag.Error(Codes.UndefinedMethod, ctx.File, ce.Span,
-                $"cannot call '{ma.Member}' on '{Describe(recv.Type)}'");
+            diag.Error(Codes.UndefinedMethod, ctx.File, ce.Span, $"cannot call '{ma.Member}' on '{Describe(recv.Type)}'");
             return new IrInstanceCall(recv, Mangler.FreeFunc(ma.Member, [], false, false, false), IrType.Error, args);
         }
 
-        // bare call: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in: check locals, free functions, then sibling methods we're in
+        // bare call: check locals, free functions, then sibling methods we're in
         if (ce.Callee is IdentExpr id)
         {
             // local variable holding a function pointer shadows any free function of the same name
@@ -4354,7 +4364,8 @@ internal sealed class TypeResolver(
                 return ResolveIndirectCallArgs(calleeState, stateFp, args, ctx, ce.Span, ce.Args);
             }
 
-            if (TryResolveArcIntrinsic(id.Name, args, ctx, ce.Span) is { } arc) return arc;
+            var arc = TryResolveArcIntrinsic(id.Name, args, ctx, ce.Span);
+            if (arc != null) return arc;
 
             if (ResolveFuncTemplate(id.Name, ctx.File, out var collidingFiles) is { } tmpl)
             {
@@ -4367,18 +4378,22 @@ internal sealed class TypeResolver(
 
                 var otherPf = sym.LookupPrivateFunc(ctx.File, id.Name);
                 var otherFsym = LookupFreeFuncVisible(id.Name);
-                bool otherFsymInScope = FuncInScope(otherFsym);
-                bool hasMethodCandidate = !string.IsNullOrEmpty(ctx.CurClass) &&
+                bool otherInScope = FuncInScope(otherFsym);
+                bool hasMethod = !string.IsNullOrEmpty(ctx.CurClass) &&
                     (sym.LookupMethod(ctx.CurClass, id.Name) != null || _mthTmpls.ContainsKey(new MemberKey(ctx.CurClass, id.Name)));
 
-                if (otherPf != null || otherFsymInScope || hasMethodCandidate)
+                if (otherPf != null || otherInScope || hasMethod)
                 {
-                    string otherDesc = otherPf != null ? $"a private free function in '{Path.GetFileNameWithoutExtension(ctx.File)}'"
-                        : otherFsymInScope ? $"a free function in '{Path.GetFileNameWithoutExtension(otherFsym!.Module)}'"
-                        : $"a method of '{Mangler.DisplayName(ctx.CurClass)}'";
+                    string otherDesc;
+                    if (otherPf != null)
+                        otherDesc = $"a private free function in '{Path.GetFileNameWithoutExtension(ctx.File)}'";
+                    else if (otherInScope)
+                        otherDesc = $"a free function in '{Path.GetFileNameWithoutExtension(otherFsym!.Module)}'";
+                    else
+                        otherDesc = $"a method of '{Mangler.DisplayName(ctx.CurClass)}'";
                     diag.Error(Codes.AmbiguousCall, ctx.File, ce.Span,
                         $"'{id.Name}' is ambiguous between the generic function declared in '{Path.GetFileNameWithoutExtension(tmpl.File)}' and {otherDesc}; qualify with '{Path.GetFileNameWithoutExtension(tmpl.File)}.{id.Name}(...)'" +
-                        (hasMethodCandidate ? $", 'self.{id.Name}(...)', or '{Mangler.DisplayName(ctx.CurClass)}.{id.Name}(...)' as appropriate" : ""));
+                        (hasMethod ? $", 'self.{id.Name}(...)', or '{Mangler.DisplayName(ctx.CurClass)}.{id.Name}(...)' as appropriate" : ""));
                     return new IrStaticCall(Mangler.FreeFunc(id.Name, [], false, false, false), IrType.Void, args);
                 }
 
@@ -4437,10 +4452,10 @@ internal sealed class TypeResolver(
                         Mangler.Method(ctx.CurClass, id.Name, [], false), null, ctx, ce);
                 }
             }
-            if (ctx.Locals.Lookup(id.Name) is { } shadowingLocal)
+            if (ctx.Locals.Lookup(id.Name) is { } shadowLocal)
             {
                 diag.Error(Codes.UndefinedMethod, ctx.File, ce.Span,
-                    $"'{id.Name}' is a '{Describe(shadowingLocal)}', which cannot be called",
+                    $"'{id.Name}' is a '{Describe(shadowLocal)}', which cannot be called",
                     ["only a function, or a variable of function-pointer type, can be called",
                      $"a callable variable is declared as 'let func(<params>) -> <ret> {id.Name} = ...;'"]);
                 return new IrStaticCall(Mangler.FreeFunc(id.Name, [], false, false, false), IrType.Error, args);
@@ -4492,14 +4507,13 @@ internal sealed class TypeResolver(
 
     /// <summary>
     /// Requires an integer subscript for a fixed-array or pointer index. Only the operator-'[]' path
-    /// checks its index; raw indexing lowers straight to C "a[i]", so a bool or a class reference used
+    /// checks its index. Raw indexing lowers straight to C "a[i]", so a bool or a class reference used
     /// to reach the C compiler as a subscript.
     /// </summary>
     private void CheckIndexIsInteger(IrExpr idx, ResolveCtx ctx, TextSpan span)
     {
         if (IsInteger(idx.Type) || idx.Type is IrEnumType) return;
-        diag.Error(Codes.TypeMismatch, ctx.File, span,
-            $"index must be an integer, got '{Describe(idx.Type)}'");
+        diag.Error(Codes.TypeMismatch, ctx.File, span, $"index must be an integer, got '{Describe(idx.Type)}'");
     }
 
     private IrExpr ResolveIndex(IndexExpr ix, ResolveCtx ctx)
@@ -4515,21 +4529,28 @@ internal sealed class TypeResolver(
             CheckAssign(idx, idxType, "the index", ctx, Codes.TypeMismatch);
             return new IrInstanceCall(obj, getOp.CName, ResolveType(getOp.Type), [idx]) { Span = ix.Span };
         }
-        IrType elem;
-        if (obj.Type is IrArrayType at) elem = at.Elem;
-        else if (obj.Type is IrPtrType pt)
-        {
-            if (!ctx.InUnsafe)
-                diag.Error(Codes.UnsafeRequired, ctx.File, ix.Span, "pointer indexing requires an 'unsafe' block");
-            elem = pt.Inner;
-        }
-        else
-        {
-            diag.Error(Codes.IndexOnNonCollection, ctx.File, ix.Span, $"'{Describe(obj.Type)}' cannot be indexed");
-            elem = IrType.Int;
-        }
+        var elem = IndexedElemType(obj, ix.Span, ctx);
         CheckIndexIsInteger(idx, ctx, ix.Index.Span);
         return new IrIndex(obj, idx, elem);
+    }
+
+    /// <summary>
+    /// The element type raw indexing yields: a fixed array's element, or what a pointer points at
+    /// (unsafe only). Anything else can't be indexed.
+    /// </summary>
+    private IrType IndexedElemType(IrExpr obj, TextSpan span, ResolveCtx ctx)
+    {
+        if (obj.Type is IrArrayType at) return at.Elem;
+
+        if (obj.Type is IrPtrType pt)
+        {
+            if (!ctx.InUnsafe)
+                diag.Error(Codes.UnsafeRequired, ctx.File, span, "pointer indexing requires an 'unsafe' block");
+            return pt.Inner;
+        }
+
+        diag.Error(Codes.IndexOnNonCollection, ctx.File, span, $"'{Describe(obj.Type)}' cannot be indexed");
+        return IrType.Int;
     }
 
     /// <summary>
@@ -4574,7 +4595,7 @@ internal sealed class TypeResolver(
             }
             var rhs = ResolveExpr(asgn.Value, ctx);
             BinOp baseOp = asgn.Op.BaseOp()!.Value;
-            string? elemClass = ClassNameOf(current.Type);
+            string? elemClass = DirectClassNameOf(current.Type);
             IrExpr combined;
             if (elemClass != null && sym.LookupOperator(elemClass, baseOp.Sym(), 1) is { } elemOp)
             {
@@ -4600,19 +4621,7 @@ internal sealed class TypeResolver(
             return new IrExprStmt(new IrLitInt(0));
         }
 
-        IrType elem;
-        if (obj.Type is IrArrayType at) elem = at.Elem;
-        else if (obj.Type is IrPtrType pt)
-        {
-            if (!ctx.InUnsafe)
-                diag.Error(Codes.UnsafeRequired, ctx.File, ixt.Span, "pointer indexing requires an 'unsafe' block");
-            elem = pt.Inner;
-        }
-        else
-        {
-            diag.Error(Codes.IndexOnNonCollection, ctx.File, ixt.Span, $"'{Describe(obj.Type)}' cannot be indexed");
-            elem = IrType.Int;
-        }
+        var elem = IndexedElemType(obj, ixt.Span, ctx);
         CheckIndexIsInteger(idx, ctx, ixt.Index.Span);
         var val = ResolveExpr(asgn.Value, ctx);
         if (asgn.Op == AssignOp.Assign)
@@ -4622,7 +4631,7 @@ internal sealed class TypeResolver(
             return new IrAssign(target, AssignOp.Assign, val);
         }
         string elemBaseOp = asgn.Op.BaseOp()!.Value.Sym();
-        if (ClassNameOf(elem) is { } elemClass2 && sym.LookupOperator(elemClass2, elemBaseOp, 1) is { } elemOp2)
+        if (DirectClassNameOf(elem) is { } elemClass2 && sym.LookupOperator(elemClass2, elemBaseOp, 1) is { } elemOp2)
         {
             CheckOperatorAccess(elemClass2, elemBaseOp, ctx, asgn.Span);
             val = CheckOpArg(elemOp2, val, ctx);
@@ -4649,12 +4658,7 @@ internal sealed class TypeResolver(
     /// </summary>
     private IrExpr ResolveNew(NewExpr ne, ResolveCtx ctx)
     {
-        var args = new List<IrExpr>(ne.Args.Length);
-        for (int i = 0; i < ne.Args.Length; i++)
-        {
-            var a = ne.Args[i];
-            args.Add(ResolveExpr(a is RefArgExpr ra ? ra.Target : a, ctx));
-        }
+        var args = ResolveArgs(ne.Args, ctx);
 
         string typeName = ne.Type.ToSpecString();
         if (typeName == NamedSpec.Poison) return Poison(ne.Span);
@@ -4671,11 +4675,9 @@ internal sealed class TypeResolver(
         {
             string shown = Mangler.DisplayName(typeName);
             if (sym.IsClass(typeName))
-                diag.Error(Codes.NewOnNonClass, ctx.File, ne.Span,
-                    $"'{shown}' is not in scope; import its module");
+                diag.Error(Codes.NewOnNonClass, ctx.File, ne.Span, $"'{shown}' is not in scope; import its module");
             else if (SymbolTable.Primitives.Contains(typeName))
-                diag.Error(Codes.NewOnNonClass, ctx.File, ne.Span,
-                    $"'{shown}' is a primitive; use 'let', not 'new'");
+                diag.Error(Codes.NewOnNonClass, ctx.File, ne.Span, $"'{shown}' is a primitive; use 'let', not 'new'");
             else if (sym.IsUnion(typeName))
                 diag.Error(Codes.NewOnNonClass, ctx.File, ne.Span,
                     $"'{shown}' is a union and cannot be instantiated with 'new'",
@@ -4705,6 +4707,13 @@ internal sealed class TypeResolver(
         return new IrNew(typeName, args);
     }
 
+    /// <summary>
+    /// Resolves call or constructor arguments. A 'ref' argument resolves as its target; CoerceArgs
+    /// deals with the 'ref' itself once the parameter is known.
+    /// </summary>
+    private List<IrExpr> ResolveArgs(Expr[] args, ResolveCtx ctx) =>
+        [.. args.Select(a => ResolveExpr(a is RefArgExpr ra ? ra.Target : a, ctx))];
+
     private IrExpr ResolveCollectionInit(NewExpr ne, string typeName, List<IrExpr> ctorArgs, ResolveCtx ctx)
     {
         var add = sym.LookupMethod(typeName, "Add");
@@ -4721,7 +4730,7 @@ internal sealed class TypeResolver(
             return new IrNew(typeName, ctorArgs);
         }
         var elemType = ResolveType(add.Sig.Params[0].Type);
-        var inits = new List<IrExpr>(ne.CollectionInit.Length);
+        var inits = new List<IrExpr>();
         foreach (var el in ne.CollectionInit)
         {
             var r = Coerce(ResolveExpr(el, ctx), elemType, ctx);
@@ -4739,11 +4748,8 @@ internal sealed class TypeResolver(
             diag.Error(Codes.TypeMismatch, ctx.File, al.Span, "empty array literal '[]' has no element type");
             return new IrArrayLit(Arr(IrType.Int, 0), []);
         }
-        var elems = new List<IrExpr>(al.Elems.Length);
-        for (int i = 0; i < al.Elems.Length; i++)
-        {
-            elems.Add(ResolveExpr(al.Elems[i], ctx));
-        }
+        // the first element decides the type and we check that the rest fit
+        List<IrExpr> elems = [.. al.Elems.Select(el => ResolveExpr(el, ctx))];
         var elemType = elems[0].Type;
         for (int i = 1; i < elems.Count; i++)
         {
@@ -4770,8 +4776,7 @@ internal sealed class TypeResolver(
                 $"'{g.Written}' is a type, not a value",
                 [$"to build one of its variants, call it: '{g.Written}.SomeVariant(...)'"]);
         else if (sym.IsUnion(g.Name) || sym.IsClass(g.Name) || sym.IsEnum(g.Name))
-            diag.Error(Codes.TypeMismatch, ctx.File, g.Span,
-                $"'{g.Name}' is not generic, so it takes no type arguments");
+            diag.Error(Codes.TypeMismatch, ctx.File, g.Span, $"'{g.Name}' is not generic, so it takes no type arguments");
         else
             diag.Error(Codes.UndefinedType, ctx.File, g.Span, $"unknown generic type '{g.Name}'");
 
@@ -4786,9 +4791,7 @@ internal sealed class TypeResolver(
     private IrExpr? ResolveGenericUnionConstruct(
         string baseName, string variant, List<IrExpr> args, ResolveCtx ctx, TextSpan span)
     {
-        var instances = new List<string>();
-        foreach (var inst in Mangler.InstancesOf(baseName))
-            if (sym.IsUnion(inst)) instances.Add(inst);
+        var instances = Mangler.InstancesOf(baseName).Where(sym.IsUnion).ToList();
 
         if (instances.Count == 0)
         {
@@ -4879,5 +4882,4 @@ internal sealed class TypeResolver(
     }
 
     #endregion
-
 }

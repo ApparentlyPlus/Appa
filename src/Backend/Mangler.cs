@@ -1,6 +1,7 @@
 namespace Appa;
 
 using System.Collections.Immutable;
+using System.Text;
 
 /// <summary>
 /// A generic instantiation's structure. The template it stamps and the arguments it stamps it
@@ -12,9 +13,8 @@ internal static class Mangler
 {
     public const string KernelEntry = "gata_kernelspace_main";
 
-    // C keywords and the standard macros that behave like them. None is a Gata keyword, so a
-    // program may use them all - and the names emitted verbatim (locals, parameters, and the
-    // members of a generated struct) are therefore the ones that can collide.
+    // C keywords and the standard macros that behave like them. None of them are Gata keywords, so user code is free to name a local 'register' or 'errno' -
+    // we have to mangle any emitted verbatim identifier that collides with this list.
     private static readonly System.Collections.Frozen.FrozenSet<string> CReserved =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
         [
@@ -37,36 +37,27 @@ internal static class Mangler
             "HUGE_VAL", "HUGE_VALF", "INFINITY", "NAN", "M_PI", "M_E",
             "DBL_MAX", "DBL_MIN", "DBL_EPSILON", "FLT_MAX", "FLT_MIN", "FLT_EPSILON",
             "SIZE_MAX", "PTRDIFF_MAX", "INTPTR_MAX", "UINTPTR_MAX",
+            "cdecl", "near", "far", "pascal", "winapi", "WINAPI", "CALLBACK", "APIENTRY",
+            "IN", "OUT", "OPTIONAL", "CONST", "VOID", "min", "max",
+            "TRUE", "FALSE", "INVALID_HANDLE_VALUE", "ERROR", "interface",
         ], StringComparer.Ordinal);
 
     /// <summary>
     /// The C spelling of a local or parameter name. Names printed as written can collide with C's
-    /// vocabulary; those get a trailing underscore. Apply at every site that prints the name.
+    /// vocabulary. Those get a trailing underscore. Apply at every site that prints the name.
     /// </summary>
-    public static string Local(string name)
-    {
-        return CReserved.Contains(name) ? name + "_" : name;
-    }
+    public static string Local(string name) => CReserved.Contains(name) ? name + "_" : name;
 
-    public static string Member(string name)
-    {
-        return CReserved.Contains(name) ? name + "_" : name;
-    }
+    public static string Member(string name) => CReserved.Contains(name) ? name + "_" : name;
 
     /// <summary>
-    /// True if the name is a C keyword or a standard macro behaving like one, and so can't stand as an
-    /// identifier in emitted C. For names we can't rename because the caller author pinned them to C
-    /// text of their own.
+    /// True if the name is a C keyword or a standard macro behaving like one, and so can't stand as
+    /// an identifier in emitted C. For names we can't rename because the caller author pinned
+    /// them to C text of their own.
     /// </summary>
-    public static bool IsCReserved(string name)
-    {
-        return CReserved.Contains(name);
-    }
+    public static bool IsCReserved(string name) => CReserved.Contains(name);
 
-    public static bool IsReservedLocal(string name)
-    {
-        return name.StartsWith("__", StringComparison.Ordinal);
-    }
+    public static bool IsReservedLocal(string name) => name.StartsWith("__", StringComparison.Ordinal);
 
     [field: ThreadStatic]
     private static NameTable _names
@@ -149,8 +140,7 @@ internal static class Mangler
 
     public static bool IsGenericTemplate(string baseName) => _names.Templates.Contains(baseName);
 
-    public static IReadOnlyList<string> InstancesOf(string baseName) =>
-        _names.StampedByBase.GetValueOrDefault(baseName) ?? [];
+    public static IReadOnlyList<string> InstancesOf(string baseName) => _names.StampedByBase.GetValueOrDefault(baseName) ?? [];
 
     public static string? ScopedKind(string qualified) => _names.Scopes?.KindOf(qualified);
 
@@ -209,92 +199,54 @@ internal static class Mangler
         return at < 0 ? name : string.Concat(name.AsSpan(0, at), "_s", Hash(name.AsSpan(at)));
     }
 
-    public static string Class(string name)
-    {
-        return _names.Dense.GetValueOrDefault(name, $"gata_{Sanitize(name)}");
-    }
+    public static string Class(string name) => _names.Dense.GetValueOrDefault(name, $"gata_{Sanitize(name)}");
 
-    public static string Allocator(string cls)
-    {
-        return _names.Dense.TryGetValue(cls, out var d) ? d + "_n" : $"new_{Sanitize(cls)}";
-    }
+    public static string Allocator(string cls) =>
+        _names.Dense.TryGetValue(cls, out var d) ? d + "_n" : $"new_{Sanitize(cls)}";
 
-    public static string Dtor(string cls)
-    {
-        return _names.Dense.TryGetValue(cls, out var d) ? d + "_d" : $"gata_{Sanitize(cls)}__dtor";
-    }
+    public static string Dtor(string cls) =>
+        _names.Dense.TryGetValue(cls, out var d) ? d + "_d" : $"gata_{Sanitize(cls)}__dtor";
 
-    public static string ThreadEntry(string full)
-    {
-        return $"gata_{full}_main";
-    }
+    public static string ThreadEntry(string full) => $"gata_{full}_main";
 
-    public static string ProcessVar(string procFull, string name)
-    {
-        return $"gata_{Sanitize(procFull)}_state_{Sanitize(name)}";
-    }
+    public static string ProcessVar(string procFull, string name) =>
+        $"gata_{Sanitize(procFull)}_state_{Sanitize(name)}";
 
     /// <summary>
     /// The C name of the generated function that assigns a process's variables their initial values.
     /// External linkage: the launcher lives in its own translation unit.
     /// </summary>
-    public static string ProcessStateInit(string procFull)
-    {
-        return $"gata_{Sanitize(procFull)}_state_init";
-    }
+    public static string ProcessStateInit(string procFull) => $"gata_{Sanitize(procFull)}_state_init";
 
-    public static string Enum(string name)
-    {
-        return $"gata_{Sanitize(name)}";
-    }
+    public static string Enum(string name) => $"gata_{Sanitize(name)}";
 
-    public static string EnumMember(string enumName, string member)
-    {
-        return $"gata_{Sanitize(enumName)}_{member}";
-    }
+    public static string EnumMember(string enumName, string member) => $"gata_{Sanitize(enumName)}_{member}";
 
-    public static string Union(string name)
-    {
-        return $"gata_{Sanitize(name)}";
-    }
+    public static string Union(string name) => $"gata_{Sanitize(name)}";
 
-    public static string UnionTag(string unionName, string variant)
-    {
-        return $"gata_{Sanitize(unionName)}_{variant}";
-    }
+    public static string UnionTag(string unionName, string variant) => $"gata_{Sanitize(unionName)}_{variant}";
 
     /// <summary>
     /// The C name of a managed union's generated retain, which switches on the tag and returns the
     /// union unchanged so it composes like the runtime intrinsic. Not densified, since unions keep
     /// their readable typedef name and one type must be spelled one way.
     /// </summary>
-    public static string UnionRetain(string name)
-    {
-        return $"gata_{Sanitize(name)}__retain";
-    }
+    public static string UnionRetain(string name) => $"gata_{Sanitize(name)}__retain";
 
-    public static string UnionRelease(string name)
-    {
-        return $"gata_{Sanitize(name)}__release";
-    }
+    public static string UnionRelease(string name) => $"gata_{Sanitize(name)}__release";
 
-    public static string UnionEq(string name)
-    {
-        return $"gata_{Sanitize(name)}__eq";
-    }
+    public static string UnionEq(string name) => $"gata_{Sanitize(name)}__eq";
 
-    public static string Method(string owner, string name, IReadOnlyList<Param> ps, bool overloaded)
-    {
-        return $"gata_{Sanitize(owner)}_{name}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
-    }
+    public static string Method(string owner, string name, IReadOnlyList<Param> ps, bool overloaded) =>
+        $"gata_{Sanitize(owner)}_{name}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
 
     /// <summary>
-    /// The C function name for a free function. Entry functions use the kernel entry constant; extern
-    /// functions use their bare C name; all others get the gata_ prefix.
+    /// The C function name for a free function. Entry functions use the kernel entry constant. Extern
+    /// functions use their bare C name. All others get the gata_ prefix.
     /// </summary>
     public static string FreeFunc(string name, IReadOnlyList<Param> ps, bool overloaded, bool isEntry, bool isExtern)
     {
-        if (isEntry)  return KernelEntry;
+        if (isEntry) return KernelEntry;
         if (isExtern) return name;
         string b = name.StartsWith("gata_") ? name : $"gata_{Sanitize(name)}";
         return b + (overloaded ? "_" + OverloadSuffix(ps) : "");
@@ -304,19 +256,14 @@ internal static class Mangler
     /// The C function name for a file-local private free function, prefixed by a stable per-file token
     /// so two files may reuse the same name without clashing.
     /// </summary>
-    public static string PrivateFreeFunc(string fileToken, string name, IReadOnlyList<Param> ps, bool overloaded)
-    {
-        return $"gata_f{fileToken}_{Sanitize(name)}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
-    }
+    public static string PrivateFreeFunc(string fileToken, string name, IReadOnlyList<Param> ps, bool overloaded) =>
+        $"gata_f{fileToken}_{Sanitize(name)}" + (overloaded ? "_" + OverloadSuffix(ps) : "");
 
     /// <summary>
     /// Returns a stable 8-hex C-identifier fragment derived from the declaring file path via a 32-bit
     /// FNV-1a hash, used to namespace file-local function names.
     /// </summary>
-    public static string FileToken(string file)
-    {
-        return Hash(file);
-    }
+    public static string FileToken(string file) => Hash(file);
 
     /// <summary>
     /// A stable 8-hex C-identifier fragment derived from a string via 32-bit FNV-1a. Stable across
@@ -330,7 +277,7 @@ internal static class Mangler
     }
 
     /// <summary>
-    /// The C name for an operator overload. 'overloaded' appends a disambiguating suffix - only 'as'
+    /// The C name for an operator overload. 'overloaded' appends a disambiguating suffix. Only 'as'
     /// can have more than one per class today, distinguished by parameter type as every other
     /// parameterized overload already is.
     /// </summary>
@@ -372,6 +319,10 @@ internal static class Mangler
         };
     }
 
+    /// <summary>
+    /// The overload suffix that distinguishes parameter-type combinations, encoding each parameter's
+    /// mangled type name joined by underscores.
+    /// </summary>
     public static string OverloadSuffix(IReadOnlyList<Param> ps)
     {
         if (ps.Count == 0) return "void";
@@ -387,78 +338,35 @@ internal static class Mangler
         return sb.ToString();
     }
 
-    private static readonly System.Buffers.SearchValues<char> IdentChars =
-        System.Buffers.SearchValues.Create(
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
-
     /// <summary>
     /// Converts a Gata type name to a C-identifier fragment. Every non-identifier character becomes a
-    /// separating underscore (collapsed to prevent runs); pointer stars become _p markers so distinct
+    /// separating underscore (collapsed to prevent runs). Pointer stars become _p markers so distinct
     /// pointer types never collapse to the same suffix.
     /// </summary>
     internal static string MangleTypeName(string t)
     {
-        ReadOnlySpan<char> span = t.AsSpan().Trim();
-        if (span.IsEmpty) return "x";
-
-        int maxLen = span.Length * 2;
-        char[]? rented = null;
-        Span<char> dest = maxLen <= 256
-            ? stackalloc char[256]
-            : (rented = System.Buffers.ArrayPool<char>.Shared.Rent(maxLen));
-
-        try
+        var sb = new StringBuilder();
+        bool lastSep = false;
+        foreach (char c in t.Trim())
         {
-            int destIdx = 0;
-            bool lastWasSep = false;
-
-            while (!span.IsEmpty)
+            if (char.IsAsciiLetterOrDigit(c) || c == '_')
             {
-                int at = span.IndexOfAnyExcept(IdentChars);
-                int run = at < 0 ? span.Length : at;
-                if (run > 0)
-                {
-                    span[..run].CopyTo(dest[destIdx..]);
-                    destIdx += run;
-                    lastWasSep = false;
-                    span = span[run..];
-                    if (span.IsEmpty) break;
-                }
-
-                if (span[0] == '*')
-                {
-                    dest[destIdx++] = '_';
-                    dest[destIdx++] = 'p';
-                    lastWasSep = false;
-                }
-                else if (!lastWasSep)
-                {
-                    dest[destIdx++] = '_';
-                    lastWasSep = true;
-                }
-                span = span[1..];
+                sb.Append(c);
+                lastSep = false;
             }
-
-            while (destIdx > 0 && dest[destIdx - 1] == '_')
+            else if (c == '*')
             {
-                destIdx--;
+                sb.Append("_p");
+                lastSep = false;
             }
-
-            int startIdx = 0;
-            while (startIdx < destIdx && dest[startIdx] == '_')
+            else if (!lastSep)
             {
-                startIdx++;
-            }
-
-            int finalLen = destIdx - startIdx;
-            return finalLen <= 0 ? "x" : new string(dest.Slice(startIdx, finalLen));
-        }
-        finally
-        {
-            if (rented != null)
-            {
-                System.Buffers.ArrayPool<char>.Shared.Return(rented);
+                sb.Append('_');
+                lastSep = true;
             }
         }
+
+        string r = sb.ToString().Trim('_');
+        return r.Length == 0 ? "x" : r;
     }
 }
