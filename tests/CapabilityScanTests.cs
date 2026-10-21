@@ -21,6 +21,12 @@ public class CapabilityScanTests
         @intrinsic(env_read)
         @extern int func _env_read();
 
+        @intrinsic(env_key_read)
+        @extern int func _env_key_read();
+
+        @intrinsic(env_key_pending)
+        @extern int func _env_key_pending();
+
         """;
 
     private static CapabilityScan Scan(string src)
@@ -33,6 +39,9 @@ public class CapabilityScanTests
         return new CapabilityScan(module).Run();
     }
 
+    /// <summary>
+    /// The control: a clock read on the path from the entry point is found.
+    /// </summary>
     [Fact]
     public void EntryClockDeclaresTime() =>
         Assert.True(Scan("realm kernel { entry func Main() { let int64 t = _env_time_ns(); } }").Time);
@@ -54,6 +63,10 @@ public class CapabilityScanTests
             realm kernel { entry func Main() { let Logger l = new Logger(1); } }
             """).Time);
 
+    /// <summary>
+    /// The same hole for input, including through a call our destructor makes (not directly inside it) -
+    /// so this pins that the destructor is a real walk root, not a single-level special case.
+    /// </summary>
     [Fact]
     public void DestructorReachesCallees() =>
         Assert.True(Scan("""
@@ -66,6 +79,25 @@ public class CapabilityScanTests
             realm kernel { entry func Main() { let Prompt p = new Prompt(1); } }
             """).Input);
 
+    /// <summary>
+    /// A raw key read is input just like a line read. Missing it would build an image with no
+    /// keyboard IRQ, and the read would block forever.
+    /// </summary>
+    [Fact]
+    public void KeyReadDeclaresInput() =>
+        Assert.True(Scan("realm kernel { entry func Main() { let int k = _env_key_read(); } }").Input);
+
+    /// <summary>
+    /// So is only polling for one, since the count stays at zero without the IRQ.
+    /// </summary>
+    [Fact]
+    public void KeyPendingDeclaresInput() =>
+        Assert.True(Scan("realm kernel { entry func Main() { let int n = _env_key_pending(); } }").Input);
+
+    /// <summary>
+    /// The other half: a program that touches neither must not have them declared, or the scan would
+    /// be passing these tests by turning everything on.
+    /// </summary>
     [Fact]
     public void NeitherUsedNeitherDeclared()
     {
@@ -95,6 +127,9 @@ public class CapabilityScanTests
         return files.Single(f => f.Name == "shared.h").Content;
     }
 
+    /// <summary>
+    /// Reference counts go atomic exactly when the program declares a process.
+    /// </summary>
     [Fact]
     public void AtomicOnlyWithProcess()
     {
@@ -109,6 +144,9 @@ public class CapabilityScanTests
                             "  entry func Main() { let C c = new C(); } }"));
     }
 
+    /// <summary>
+    /// The definition is guarded so a '-D' on the command line wins.
+    /// </summary>
     [Fact]
     public void CliForcesAtomic()
     {
@@ -122,6 +160,9 @@ public class CapabilityScanTests
             $"the definition must sit inside '#ifndef', or -D cannot win:\n{header[..Math.Min(600, header.Length)]}");
     }
 
+    /// <summary>
+    /// And the toolchain does pass it whenever it resolves threads on, so the two halves meet.
+    /// </summary>
     [Fact]
     public void ThreadsPassAtomicDefine()
     {
