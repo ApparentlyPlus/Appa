@@ -8,6 +8,11 @@ public class ToolchainFlagsTests
     private static List<string> Flags(string rel, bool isMac = false) =>
         Toolchain.CFlagsFor(rel, "/src", GatosFlags.For(Mode.Debug), [], isMac);
 
+    /// <summary>
+    /// No translation unit is compiled under semantics other than the ones the language promises.
+    /// Any flag that changes what an arithmetic expression means belongs on this list, and it
+    /// applies to hand-written C as much as to the generated Gata.
+    /// </summary>
     [Theory]
     [InlineData("-ffast-math")]
     [InlineData("-ffinite-math-only")]
@@ -18,7 +23,7 @@ public class ToolchainFlagsTests
     public void IeeeSemanticsKept(string forbidden)
     {
         foreach (var rel in (string[])["kernel/kmain.c", "ulibc/string.c",
-                                       Toolchain.GeneratedUserTu, .. GatosFlags.InterruptPath])
+                                       Toolchain.GeneratedUserTu, "kernel/sys/scheduler.c", .. GatosFlags.FpuAllowed])
             Assert.DoesNotContain(forbidden, Flags(rel));
     }
 
@@ -36,18 +41,29 @@ public class ToolchainFlagsTests
         Assert.DoesNotContain("-flto", Flags("kernel/kmain.c", isMac: true));
     }
 
+    /// <summary>
+    /// Kernel code borrows whatever FPU state the interrupted thread left, so only the allowlisted
+    /// files get floats, and those can't be auto-vectorized behind the program's back.
+    /// </summary>
     [Fact]
-    public void InterruptPathHasNoFpu()
+    public void KernelFpuAllowlist()
     {
-        Assert.NotEmpty(GatosFlags.InterruptPath);
-        foreach (var rel in GatosFlags.InterruptPath)
+        foreach (var r in GatosFlags.FpuRestrictions) Assert.Contains(r, Flags("kernel/sys/scheduler.c"));
+        Assert.NotEmpty(GatosFlags.FpuAllowed);
+        foreach (var rel in GatosFlags.FpuAllowed)
         {
             Assert.False(Toolchain.IsUserspace(rel));
-            foreach (var r in GatosFlags.FpuRestrictions) Assert.Contains(r, Flags(rel));
+            Assert.Contains("-fno-tree-vectorize", Flags(rel));
+            foreach (var r in GatosFlags.FpuRestrictions) Assert.DoesNotContain(r, Flags(rel));
         }
-        Assert.DoesNotContain(Toolchain.GeneratedUserTu, GatosFlags.InterruptPath);
+        Assert.Contains("kernel/kmain.c", GatosFlags.FpuAllowed);
+        foreach (var r in GatosFlags.FpuRestrictions) Assert.DoesNotContain(r, Flags(Toolchain.GeneratedUserTu));
     }
 
+    /// <summary>
+    /// A build's artifacts are filed under the project's name, so the name has to be usable as one
+    /// path component, and a .gconf is a text file anyone can edit.
+    /// </summary>
     [Theory]
     [InlineData("myos", "myos")]
     [InlineData("MyOS_2", "MyOS_2")]
