@@ -14,6 +14,8 @@
 
 1. [Chapter 0: Introduction](#chapter-0-introduction)
 2. [Chapter 1: The Pipeline](#chapter-1-the-pipeline)
+3. [Chapter 2: Loading Files and Following Imports](#chapter-2-loading-files-and-following-imports)
+4. [Chapter 3: The Lexer](#chapter-3-the-lexer)
 
 ---
 
@@ -359,6 +361,355 @@ Before the deep dive, here are five ideas that explain a lot of Appa's design. W
 5. **The compiler only pays for what the program uses.** Dead code gets deleted and unused OS subsystems get left out of the kernel.
 
 Next up: before the compiler can understand your program, it has to *find* it. That's Chapter 2.
+
+---
+
+# Chapter 2: Loading Files and Following Imports
+
+Before Appa can understand your program, it has to find all of it. Your `main.g` probably says `import Console;`, and `Console.g` probably imports other things in turn. This chapter is about how Appa walks that web of files, what it hands to the next stage, and what "visible" means.
+
+## Where does the walk start?
+
+`Transpile` is handed a list of starting files, and `RunFrontEnd` builds that list from exactly **two** files:
+
+```csharp
+var inputFiles = new List<string> { Path.GetFullPath(envPath), Path.GetFullPath(entryPath) };
+```
+
+* The **environment file**: found by `Cli.ResolveInputs`, which asks `Pipeline.DiscoverEnv` for the project file marked `@environment` (or you pass `--env`).
+* The **entry file**: by convention `src/main.g` (or you pass `--entry`).
+
+> [!CAUTION]
+> This is a gotcha worth remembering. Appa does **not** compile "every `.g` file in your folder". It compiles the two starting files and whatever they import, transitively. A file that nothing imports is simply never read: no errors from it, no code from it. If you add `src/helpers.g`, you must `import "src/helpers.g";` from somewhere in the import web.
+
+## Imports come in two flavours
+
+Look at the top of Appa's own boot test (`tests/Fixtures/Boot/main.g`):
+
+```gata
+import List;
+import Console;
+import Int;
+import String;
+import Math;
+import "src/lib.g";
+import "src/conc.g";
+```
+
+There are two different kinds of import here:
+
+* **`import Console;`**: a bare name. This means "a module from the standard library (libgata)". Appa looks for `Console.g` in the libgata folder (that folder is found through the `--stdlib` option, or from where `appa install` put it).
+* **`import "src/lib.g";`**: a quoted path. This means "one of *my own* files", relative to the project root.
+
+In the AST (Chapter 4), both are the same kind of node, `ImportDecl(Name, IsPath, Span)`. The `IsPath` flag is the only difference.
+
+## Walking the web: depth-first search
+
+The function that does the walking is `Pipeline.Transpile`. It contains a small inner function called `Resolve` that does the following for one file:
+
+```csharp
+void Resolve(string path, string? from, TextSpan fromSpan)
+{
+    if (!visited.Add(path)) return;          // 1. already done? skip
+    if (!File.Exists(path)) { /* error: file not found */ return; }
+    string src = File.ReadAllText(path);     // 2. read it
+    sources.Add(path, src);
+    Program? prog = null;
+    try { prog = new Parser(new Lexer(src).Tokenize()).ParseProgram(); }   // 3. lex + parse
+    catch (ParseException ex) { diag.Error(...); }
+    ...
+    foreach (var imp in prog.Items.OfType<ImportDecl>())                   // 4. recurse on imports
+    {
+        string resolved = imp.IsPath ? Path.Combine(root, imp.Name)
+                                     : ResolveLibgata(imp.Name, ...);
+        edges.Add(resolved);
+        Resolve(resolved, path, imp.Span);
+    }
+    imports[path] = edges;
+    if (prog != null) ordered.Add((path, prog));   // 5. record, AFTER the imports
+}
+```
+
+If you've seen a "depth-first search" of a graph before, that's exactly what this is. The picture for our example would be:
+
+```
+main.g                      # your entry file
+|-- Console.g               # libgata
+|   `-- String.g, Int.g     # whatever Console imports
+|-- Int.g                   # libgata
+`-- String.g                # libgata
+```
+
+A few details worth noticing:
+
+1. **`visited` prevents loops.** If `A` imports `B` and `B` imports `A`, the second visit to `A` just returns. Files are compared case-insensitively.
+2. **The file is read and parsed before its imports are followed.** That's how Appa learns what the imports *are*: they're nodes in the freshly parsed tree.
+3. **A file is added to `ordered` only after all its imports are.** So the final list is in *dependency order*: libraries first, your `main.g` last. This post-order matters for stages that want to see a definition before its uses.
+4. **A missing file is an error, not a crash.** The error is attached to the *importing* line (`from`, `fromSpan`), so you see a red underline under the `import` that failed.
+
+> [!NOTE]
+> Notice that the Lexer and Parser are already running here. In Appa there is no separate "lex everything, then parse everything" phase. Each file is lexed and parsed the moment it's loaded. That's why Chapters 3 and 4 come *after* this one but happen *during* it.
+
+## What a parse error does to everything else
+
+If a file has a syntax error, `ParseException` is thrown inside `Parser`, caught here, and turned into a diagnostic. That file's `prog` stays `null`, so it's not added to `ordered`, and the loop moves on to the other files.
+
+Remember from Chapter 1: afterwards the pipeline cuts away any diagnostics produced after loading. That means that if even one file fails to parse, the later stages (which would be confused by a missing file) never get a chance to produce misleading follow-up errors.
+
+## The output of loading
+
+`Transpile` returns four things (a tuple):
+
+| Thing       | What it is                                                                       |
+| ----------- | -------------------------------------------------------------------------------- |
+| `programs`  | A list of `(path, Program)`: every successfully parsed file, in dependency order |
+| `attempted` | Every path we tried, including failures                                          |
+| `imports`   | A graph: for each file, the list of files it directly imports                    |
+| `diag`      | The `DiagnosticBag` that collected any problems so far                           |
+
+`Program` is the root of the **AST** (abstract syntax tree), the "understood" form of one file. We'll build one in Chapter 4.
+
+## "Visible" files
+
+Here's a subtle but important rule. If `main.g` imports `Console.g`, can `main.g` use things from a file that `Console.g` imports?
+
+Appa says yes, and this is what the next function, `VisibleModules`, computes:
+
+```csharp
+public static Dictionary<string, HashSet<string>> VisibleModules(
+    Dictionary<string, List<string>> imports)
+{
+    var visible = new Dictionary<string, HashSet<string>>(...);
+    foreach (var file in imports.Keys)
+    {
+        var seen = new HashSet<string>(...) { file };
+        var stack = new Stack<string>([file]);
+        while (stack.Count > 0)
+            foreach (var dep in imports.GetValueOrDefault(stack.Pop(), []))
+                if (seen.Add(dep)) stack.Push(dep);
+        visible[file] = seen;
+    }
+    return visible;
+}
+```
+
+For each file, it computes the **transitive closure** of its imports (a fancy phrase meaning: "the files it imports, the files *those* import, and so on, plus itself").
+
+> [!NOTE]
+> This is a design decision worth pausing on. In many languages, if A imports B and B imports C, A can't see C unless it imports C directly. In Gata, imports are transitive: importing a module gives you everything that module can see. It makes `import` lighter to use (importing one library gives you what it needs) at the price of less explicit dependencies.
+
+Why is this set needed? Later, when the type checker meets a name like `Counter`, it needs to ask "is the file I'm in *allowed* to see where `Counter` was declared?" If not, it can give a much better error than just "not found": *"'Counter' is not in scope; import its module."* The `visible` dictionary is how it answers.
+
+## Environments and validation
+
+Right after loading, `RunFrontEnd` runs a few whole-program checks that need only the AST, such as `ValidateEnvironment`:
+
+```csharp
+var envs = programs.SelectMany(t => t.prog.Items.OfType<EnvironmentDecl>()...).ToList();
+if (envs.Count == 0)
+    diag.Error(Codes.File, ProjectWide, TextSpan.None, "no @environment file in the build", ...);
+else
+    foreach (var (path, span) in envs.Skip(1))
+        diag.Error(Codes.File, path, span, "multiple @environment files; exactly one is allowed");
+```
+
+That introduces a concept we haven't met: the **environment file**. Every build must contain exactly one `.g` file marked `@environment`. It is the *bridge between Gata and the platform you are targeting*:
+
+* For GatOS, it's `env.GatOS.g`. It includes the kernel's C headers and tells the compiler how to allocate memory (`_env_alloc` → `kmalloc`), print, panic, create processes, and so on.
+* For a Hosted build, it's `env.hosted.g`, and the same functions are written using plain `libc` (`malloc`, `printf`...).
+
+When you run `appa new`, the generated project gets its own `env.g`, copied from one of those templates. We'll come back to the environment's role in Chapter 7 (the compiler/runtime contract). For now, remember: **the compiler never contains the names of OS functions; the environment file supplies them.**
+
+## Recap
+
+* Appa reads the entry file, parses it, then recursively follows each `import`: a depth-first search with a `visited` set.
+* A bare `import Foo;` means libgata; `import "path.g";` means a file in your project.
+* The result is every parsed file in **dependency order**, plus an **import graph**.
+* From the graph Appa computes, for each file, the set of files it may **see** (itself plus its transitive imports).
+* Exactly one file must be the `@environment`.
+
+Now, what happens inside that `new Lexer(src).Tokenize()` call? That's Chapter 3.
+
+---
+
+# Chapter 3: The Lexer
+
+Your source file is just a long string of characters. To a computer, `let int h = 5;` is a pile of bytes: `l`, `e`, `t`, ` `, `i`, `n`, `t`... It has no idea that `let` is a keyword, that `h` is a name, or that `5` is a number.
+
+The first job of any compiler is to chop that stream of characters into meaningful chunks. The program that does this is called a **lexer** (or "tokenizer" or "scanner"; they all mean the same thing), and each chunk it produces is called a **token**.
+
+## An analogy: reading a sentence
+
+When you read *"The cat sat."*, you don't process it letter by letter. Your brain instantly groups the letters into words: `The`, `cat`, `sat`, and a full stop. You don't yet know what the sentence *means* (that's the grammar, which is the next chapter), but you've turned a stream of letters into a stream of words.
+
+The lexer does the same for code:
+
+```
+let int h = 5;                                       <-- what you wrote (a string)
+
+[Let] [TInt] [Ident "h"] [Eq] [IntLit "5"] [Semi]    <-- what the lexer produces (a list)
+```
+
+Each token has three pieces of information (`Token.cs`):
+
+```csharp
+internal readonly struct Token(TK kind, string value, TextSpan span)
+{
+    public TK Kind { get; }      // what sort of token: Let, Ident, IntLit, Semi, ...
+    public string Value { get; } // the actual text: "h", "5", ";"
+    public TextSpan Span { get; }// where it was in the file: start position + length
+}
+```
+
+* **Kind** is an `enum` called `TK` ("token kind"). There are around a hundred kinds. We'll see the groups in a moment.
+* **Value** is the raw text the token was made from.
+* **Span** is *where* the token lives in the original file: `TextSpan(Start, Length)`, which is a character offset and a length. This one is easy to forget about and is **critical**: it's how every error message later in the compiler can point a little `^^^^` at the exact spot you got wrong. Every AST node and every diagnostic carries a span that started life here.
+
+## The Lexer's job: one function in a loop
+
+The entire lexer is one class in `src/Syntax/Lexer.cs`, about 640 lines. Its outline is almost embarrassingly simple:
+
+```csharp
+public List<Token> Tokenize()
+{
+    while (_pp < src.Length) ReadOne();                          // read until the end
+    _tokens.Add(new Token(TK.EOF, "", new TextSpan(src.Length, 0)));   // add an "end" marker
+    return _tokens;
+}
+```
+
+`_pp` is the "pen position": the next character to read. `ReadOne()` reads exactly **one token** (or skips one piece of whitespace or one comment) and advances `_pp`. When `_pp` reaches the end, we append a special `EOF` ("end of file") token. The parser relies on that marker so it never has to worry about running off the end of the list.
+
+## What `ReadOne` does, in order
+
+`ReadOne()` is a long chain of "does it look like X? then do X and return" checks. Reading it top to bottom tells you everything the lexer knows:
+
+1. **Whitespace**: skipped, and no token is produced.
+2. **`// comments`**: skipped to the end of the line.
+3. **`/* comments */`**: skipped. If the closing `*/` never shows up, that's an error (otherwise an unclosed comment would silently swallow the rest of your file).
+4. **`@annotations`**: `@intrinsic(...)`, `@preamble(...)`, `@extern`, `@environment`, `@keep`, `@builtin(...)`, `@shadows`. There are exactly seven; anything else is an error: *"unknown annotation '@foo'; expected '@intrinsic', ..."*.
+5. **`native { ... }`** and **`native type Name { ... }`** and **`fields { ... }`**: more on these in a moment.
+6. **Identifiers and keywords**: a word like `Counter` or `let`.
+7. **Interpolated strings** `$"..."`.
+8. **Plain strings** `"..."`, **characters** `'a'`, and **numbers**.
+9. **Operators**, longest match first: `<<=` before `<<` before `<=` before `<`.
+10. **Everything else**: single-character punctuation like `(`, `;`, `{`.
+
+### Identifiers vs. keywords
+
+Both `Counter` and `let` look the same to the lexer: a run of letters, digits and underscores. So it reads the whole word and then looks it up in a dictionary:
+
+```csharp
+private static readonly Dictionary<string, TK> Keywords = new()
+{
+    ["import"] = TK.Import,
+    ["realm"]  = TK.Realm,
+    ["class"]  = TK.Class,
+    ["let"]    = TK.Let,
+    ["int"]    = TK.TInt,
+    ["throws"] = TK.Throws,
+    ...
+};
+```
+
+If the word is in the dictionary it becomes that keyword token; otherwise it's a plain `Ident`. That's why you can't name a variable `class`.
+
+Types like `int`, `bool`, `char` have their own token kinds (`TInt`, `TBool`, ...), and there's one more catch-all, `TPrim`, for the "width-explicit" family (`int64`, `uint`, `byte`, `usize`, ...). Their actual spelling is kept in the token's `Value`.
+
+### Operators: longest match wins
+
+Consider `>>=`. If the lexer saw `>` and immediately emitted "greater-than", it'd get this wrong. It has to look ahead. So for each possible first character, it checks the longer possibilities first:
+
+```csharp
+case '>':
+    if (Peek() == '>')
+    {
+        if (Peek(2) == '=') { Advance(3); Emit(TK.ShrEq, ">>="); return; }
+        Advance(2); Emit(TK.Shr, ">>"); return;
+    }
+    if (Peek() == '=') { Advance(2); Emit(TK.GtEq, ">="); return; }
+    break;
+```
+
+`Peek(n)` looks `n` characters ahead without consuming anything. Only when none of the longer forms match does it fall through to emitting a single `>`.
+
+Simple one-character operators like `+`, `-`, `*`, `<`, `>`, `!` that have no special meaning to the parser all fall into one catch-all kind, `Punct`, with the actual character in `Value`. The parser then tells them apart by looking at that character. (So the `-` in `-1` is a `Punct` token, and the `1` is an `IntLit`. The parser decides it's a negation.)
+
+## Two features that make the lexer less trivial
+
+### 1. `native` blocks: C hiding inside Gata
+
+Gata's standard library is partly written in Gata and partly in raw C, because at the bottom you have to talk to hardware. You'll see this in libgata files:
+
+```gata
+@intrinsic(retain)
+void* func retain(void* p) native {
+    if (p && ((gata_obj_ma*)p)->__rc != GATA_RC_STATIC)
+        GATA_RC_INC((gata_obj_ma*)p);
+    return p;
+}
+```
+
+Everything inside `native { ... }` is **C code**, not Gata. Lexing it with Gata's rules would be a disaster (C has operators and syntax Gata doesn't). So when the lexer sees the word `native` followed by `{`, it calls `ReadBalanced()`: this scans forward counting `{` and `}` until the matching close brace, and returns the *entire raw text* in between as one token, `NativeContent`.
+
+The compiler never looks inside that text. It copies it, byte for byte, into the generated C file at the right spot. (The one exception is a bit of word-substitution for generics in Chapter 6.)
+
+`native type Name { ... }` works the same way, but it also needs the type's name. The lexer glues the name and the body together into a single token, separated by an unusual invisible character (`\x1F`), which the parser later splits apart:
+
+```csharp
+string body = ReadBalanced();
+Emit(TK.NativeTypeDecl, tname + "\x1F" + body);
+```
+
+`fields { ... }` inside a class is a third case of the same trick.
+
+> [!NOTE]
+> There's a gotcha handled here: what if someone names a variable `native`? The lexer checks for the pattern *and* a following `{` or `type`. If it doesn't match, it rewinds (`_pp = start`) and treats `native` as a plain identifier. This "try it, and back out if it doesn't fit" move happens a lot in compilers.
+
+### 2. Interpolated strings: the lexer is recursive
+
+Our example has `$"half={h}"`. That's a string with a *piece of code* inside the braces. The lexer can't treat it as one blob, because `h` is a variable the later stages need to look up.
+
+So `ReadInterp()` flattens it into a sequence of tokens:
+
+```
+$"half={h}"
+
+   becomes:
+
+[InterpStrStart] [StrLit "half="] [Punct "{"] [Ident "h"] [Punct "}"] [InterpStrEnd]
+```
+
+For the part between the braces, `ReadInterp` calls `ReadOne()` itself in a loop, recursively, so the code in the braces is tokenized with the exact same rules as code anywhere else. That means you can put full expressions in there, even nested strings. (A literal brace in the text is written `{{`. Also, an interpolated string must close on the same line it opens.)
+
+Later, the parser sees this token pattern and builds a single `InterpStrExpr` node holding the parts (Chapter 4), and `Desugar` rewrites it into ordinary string concatenation (Chapter 10).
+
+## Small details that avoid big bugs
+
+* **Fractions:** a `.` only starts a fraction if it's followed by a digit. `3.5` is a float; `x.y` is member access; `3.Foo` doesn't confuse anyone.
+* **Char literals:** `'a'` is turned straight into its numeric value (97) when lexed.
+* **Escape sequences:** the lexer checks them and reports `BadEscape` for unknown ones. Unterminated strings, bad numbers and unterminated block comments each have their own error code too.
+* **`::`** is its own token (`ColonColon`). It names "the root scope", which we meet in Chapter 5.
+
+## What goes wrong, and how it's reported
+
+The lexer can't recover from garbage. If it hits something it doesn't understand, it throws a `ParseException` containing the exact `TextSpan`, a code (`G044` for general syntax errors, `G046` for unterminated literals, `G047` bad escape, `G048` bad annotation, `G049` bad number) and an optional list of hints. Remember from Chapter 2: `Transpile` catches it, makes a diagnostic out of it, and moves on.
+
+## Our example, tokenized
+
+Taking just one line from our program:
+
+```gata
+let Counter c = new Counter();
+```
+
+becomes:
+
+```
+Let   Ident("Counter")  Ident("c")  Eq  New  Ident("Counter")  LParen  RParen  Semi
+```
+
+Nine tokens. There is no structure yet: just a flat list. Nothing says that `Counter c` is "the type and name of a variable", or that `new Counter()` is an expression. Putting structure back into the flat list is the parser's job. That's next.
 
 ---
 
