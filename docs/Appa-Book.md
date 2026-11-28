@@ -18,6 +18,8 @@
 4. [Chapter 3: The Lexer](#chapter-3-the-lexer)
 5. [Chapter 4: The Parser and the AST](#chapter-4-the-parser-and-the-ast)
 6. [Chapter 5: Scopes and Names](#chapter-5-scopes-and-names)
+7. [Chapter 6: Generics and the Monomorphizer](#chapter-6-generics-and-the-monomorphizer)
+8. [Chapter 7: The Symbol Table and the Compiler/Runtime Contract](#chapter-7-the-symbol-table-and-the-compilerruntime-contract)
 
 ---
 
@@ -1171,6 +1173,446 @@ If you want to see the scope system in its full glory, the best real-world examp
 * Name uniqueness (the *name* axis) and which-C-file (the *visibility* axis) are separate.
 
 Names are now unambiguous. The next problem: what do we do about generics?
+
+---
+
+# Chapter 6: Generics and the Monomorphizer
+
+This is the chapter with the scariest-sounding word in the whole compiler: **monomorphizer**. By the end of it you'll be able to explain it to a friend, and I promise it is much simpler than it sounds.
+
+## The problem generics solve
+
+Suppose you need a list of integers. You write a `IntList` class. Next week you need a list of strings, so you copy-paste it into `StringList`. Then a list of `Counter`s... You see where this is going. The code is identical except for the type.
+
+A **generic** lets you write the code once, with a placeholder for the type:
+
+```gata
+class List[T] {
+    T*  data;
+    int length;
+    int cap;
+
+    public int func Length() { return self.length; }
+    public T func Get(int i) { ... }
+    ...
+}
+```
+
+That `[T]` says "this class is parameterised over some type, which I'll call `T`". Then at the point of use you pick the type:
+
+```gata
+let List[int]     numbers = new List[int]();
+let List[Counter] counters = new List[Counter]();
+```
+
+(This is a real excerpt: Gata's standard list is `libgata/List.g`.)
+
+## The problem *for the compiler*
+
+C has no generics. A C struct has fixed, concrete field types. There's no way to write "a struct with a field of type *some type to be decided later*". So, to emit C, Appa must turn `List[T]` into something concrete.
+
+There are two broad strategies in the compiler world:
+
+1. **Type erasure.** Compile one version of the code that works for any `T` by treating every `T` as an opaque pointer (what Java does).
+2. **Monomorphization.** Make one separate, concrete **copy** of the code for each distinct type it's used with (what C++ templates and Rust do).
+
+Appa uses the second, because it has no runtime to do the erasure bookkeeping and because the copies can be compiled as tight, type-specific C.
+
+**Monomorphization**, then, is just a fancy word:
+
+> *mono* = one, *morph* = form. "Turning a many-shaped (poly-morphic) generic into many **one-shaped** concrete copies."
+
+And **the Monomorphizer** is simply the compiler stage that does the copying. That's the full mystery.
+
+## A picture
+
+Given:
+
+```gata
+class Box[T] {
+    T value;
+    public T func Get() { return self.value; }
+}
+
+let Box[int]    a = new Box[int]();
+let Box[String] b = new Box[String]();
+```
+
+the Monomorphizer rewrites the *program itself* so it's as if you'd written:
+
+```gata
+class Box_int {
+    int value;
+    public int func Get() { return self.value; }
+}
+
+class Box_String {
+    String value;
+    public String func Get() { return self.value; }
+}
+
+let Box_int    a = new Box_int();
+let Box_String b = new Box_String();
+```
+
+The generic template `Box[T]` disappears. In its place are two ordinary classes, with names made by joining the base name and the type arguments with underscores (`Box` + `int` → `Box_int`). The naming rule lives in one place, `Mangler.GenericInstance`:
+
+```csharp
+public static string GenericInstance(string baseName, IReadOnlyList<string> args)
+{
+    var sb = new System.Text.StringBuilder(baseName);
+    foreach (var a in args) sb.Append('_').Append(a);
+    ...
+}
+```
+
+A nested use such as `List[List[int]]` works by composition: first `List_int` is stamped, then `List_List_int` uses it as its argument.
+
+> [!NOTE]
+> After this stage, the rest of the compiler almost never has to think about generics at all. That is the entire point: *push the complexity into one pass, and hand everyone downstream plain, concrete types*. This is a theme you'll see again.
+
+## How the Monomorphizer finds its work
+
+The Monomorphizer lives in `src/Semantics/Monomorphizer.cs` (1,100 lines). Its entry point is `Process`, and it works in five steps.
+
+### Step 1: collect the templates
+
+First, find every generic **class** or **union** declaration (the ones with `[T, ...]` after the name). Each is stored as a `Template` in a dictionary by name. Things it checks on the way: no template declares the same parameter twice (`class Pair[T, T]`), and no two templates share a name.
+
+### Step 2: collect the uses (the "to-do list")
+
+Remember from Chapter 4 that the parser jotted down every `Name[Args]` it saw as a `GenericUse`. Now the Monomorphizer sorts them into three buckets:
+
+* **Direct uses**: concrete, ready to stamp. `List[int]`, `Box[String]`.
+* **Skipped uses**: appear inside a generic *function* and mention that function's parameter (like `List[T]` inside `Foo[T](...)`). They can't be stamped yet because `T` isn't known. Those are handled later (see below).
+* **Deferred uses**: appear inside a generic *class* and mention *its* parameter. For example, inside `class Foo[T]` you write `List[T]`. This can't be stamped until `Foo[int]` is stamped and `T` means `int`. The use is parked, tagged with its owner, and **replayed** when the owner gets stamped.
+
+### Step 3: process a worklist
+
+Now a classic **worklist** (queue) algorithm. A queue starts with all the direct requests. Repeatedly:
+
+1. Take one request off the queue, e.g. `List[int]`.
+2. If it's already been done, skip it (`done` set).
+3. Sanity-check it: right number of arguments? (`WrongArgCount`), and `void` is not allowed as a type argument.
+4. **Instantiate** it: clone the template and substitute `T` → `int`.
+5. If the stamped class was an "owner" of any deferred uses, rewrite those uses with the now-known arguments and push them onto the queue.
+
+Step 5 is why a queue is needed: stamping one class may reveal that you need another. `Foo[int]` might contain `List[T]`, which becomes `List[int]`, which might contain `Optional[T]`, which becomes `Optional[int]`, and so on. The loop runs until the queue is empty. This is a **breadth-first** traversal of "who needs whom".
+
+### Step 4: how stamping works
+
+`Instantiate` builds three small maps: type parameter to the concrete type (as a Gata type, as a syntax tree, and as a C type). Then it walks the template's whole AST using the `SubstitutionContext` (the same tree-walker from Chapter 5), replacing every occurrence of `T`.
+
+That covers *signatures* (return types, parameter types), *field types*, and *method bodies* (statements). There's also one place where it's done textually: **native C bodies**. Recall that a `native { ... }` block is raw C that the compiler doesn't parse. If it mentions `T`, the only option is word-for-word replacement:
+
+```csharp
+// Substitutes type parameters in raw native C text, replacing whole words that match a
+// type parameter with its concrete C type. Native bodies are the one place where
+// substitution is textual. Everything else is rewritten structurally.
+public string SubWords(string text) { ... }
+```
+
+Note "whole words": replacing `T` inside `Total` would be a disaster, so it only replaces `T` as an entire identifier.
+
+### Step 5: replace the templates
+
+Finally, the program is edited: each template is **removed** from its file and the stamped concrete copies are **hoisted** into the file's top (so they're declared before use). That is `Strip(...)` in the source. Realm and process blocks are descended into too, so a template declared inside one is handled correctly.
+
+After `Process` returns, your program has no generic classes or unions left, just ordinary ones named `List_int`, `Box_String`, etc.
+
+## The wrinkle: generic *functions*
+
+So far we've covered generic classes and unions. But Gata also has generic **functions** and **methods**:
+
+```gata
+public T func Max[T](T a, T b) { if (a < b) { return b; } return a; }
+```
+
+(Real code, from `libgata/Algorithms.g`, where it is a method of `module Algorithms`.) You can call `Algorithms.Max(3, 5)` without ever writing `Max[int]`, because the compiler **infers** that `T` must be `int` from the arguments.
+
+That inference requires knowing the *types* of the arguments, and the Monomorphizer runs *before* types are known; figuring those out is the TypeResolver's job (Chapter 8). So generic functions are not stamped by the Monomorphizer. The TypeResolver stamps them **on demand**, the moment it sees a call and infers the type arguments.
+
+This creates a puzzle. Imagine `Max[T]` internally uses a `List[T]`. When the TypeResolver stamps `Max[int]`, it suddenly needs `List[int]`, a generic *class* that the Monomorphizer has already finished with. The Monomorphizer cannot go back and add it, because it's already done.
+
+## The solution: go around again
+
+Here's where the loop from Chapter 1 pays off. When the TypeResolver discovers a new class instantiation it needs, it doesn't try to patch things. It records it as a **`GenericSeed`**, a little note saying "please also stamp `List[int]`":
+
+```csharp
+internal readonly record struct GenericSeed(string Base, string[] Args, TextSpan Span, string File)
+```
+
+Back in `Pipeline.BuildModule`:
+
+```csharp
+foreach (var s in resolver.PendingInstantiations) if (seeded.Add(s.Key)) seeds.Add(s);
+if (seeds.Count == before) break;      // nothing new? we're done
+```
+
+If there are new seeds, the pipeline throws the round's results away, starts again from the pristine parsed program (**with** the seeds added to the Monomorphizer's to-do list), and goes through binding, monomorphization, symbol collection and type resolution once more. This time `List[int]` exists up front. If the new round discovers still more seeds, go around again. The cap is `MaxMonomorphizationRounds = 6`; after that Appa stops looping.
+
+It's the compiler equivalent of "I'll run the experiment again now that I know what I was missing". It's simple, a little wasteful, and extremely hard to get wrong, which is why it was chosen over trying to make the stages talk back and forth mid-run.
+
+## Errors in generics
+
+One nice detail: a stamped instance is a *copy*. If your template has a type error (say, `Foo[T]` calls a method `T` doesn't have), you don't want the identical complaint repeated once per `Foo[...]` instantiation. So when the type checker is working on a stamped instance, diagnostics are deduplicated per `(instance, code, message)` (`DiagnosticBag.InstanceScope`). One mistake, reported once.
+
+And when a bad instantiation is rejected (say, wrong number of type arguments), the Monomorphizer calls `Mangler.MarkGenericFailed(...)`, so that a later "type `Foo_x` doesn't exist" error doesn't pile on top of the real one. This is the same "suppress the cascade" instinct we've seen already.
+
+## Recap
+
+* A **generic** is code written once with a placeholder type; **monomorphization** makes one concrete copy per distinct use (`List[int]` → `List_int`).
+* The **Monomorphizer** is the stage that does it for generic **classes and unions**, using a worklist that also handles generics-inside-generics.
+* Templates are **removed** from the program, replaced by their concrete copies.
+* Generic **functions and methods** are stamped later by the TypeResolver, with inference.
+* When it discovers new class instantiations, it leaves **seeds**, and the pipeline loops back (up to 6 rounds) so the Monomorphizer can create them.
+
+The program now contains only concrete classes, enums, unions and functions. Next the compiler builds the index of everything that exists.
+
+---
+
+# Chapter 7: The Symbol Table and the Compiler/Runtime Contract
+
+After the Monomorphizer, the program is made of concrete things with unique names. Now the compiler does something that looks boring but is important: it builds a **directory** of everything that exists.
+
+This chapter has two halves. First, the directory itself (the symbol table). Second, one of Appa's most elegant design choices: how the compiler talks to the standard library and the operating system **without hardcoding a single one of their names**.
+
+## Part 1: The symbol table
+
+### What is a symbol table?
+
+Imagine arriving at a huge office building. Before you can deliver anything, you need the directory in the lobby: *"Counter: 3rd floor. Half: 5th floor. ..."*. A **symbol table** is that directory for your program: a lookup structure which answers questions like:
+
+* Is there a class called `Counter`? What file is it in?
+* Does `Counter` have a field `n`? What's its type?
+* Does `Counter` have a method `Bump`? What parameters does it take? Is it static? Does it `throws`?
+* Is there a free function called `Half`? Are there several overloads?
+
+Why build it in advance, instead of checking declarations as we go? Because of **forward references**. In Gata, as in most languages, you can use a function before the line where it's defined:
+
+```gata
+void func A() { B(); }     // B is used here...
+void func B() { ... }      // ...and defined here
+```
+
+If the type checker walked the code top to bottom and only noted declarations as it met them, it would complain at `B()`. So the compiler makes **two passes**:
+
+1. **Pass 1 (this stage): collect declarations.** Walk the whole program but look *only* at declarations; record what each is and its signature, ignoring bodies.
+2. **Pass 2 (the TypeResolver, next chapter): check bodies.** Now every name has an entry in the directory.
+
+### The collector
+
+`SymbolCollector` (`src/Semantics/SymbolCollector.cs`) does pass 1. Its core is a method called `P1Top` ("pass 1, top-level item") that handles each kind of declaration:
+
+```csharp
+private void P1Top(TopLevel item, string file)
+{
+    switch (item)
+    {
+        case NativeBlock nb:   ... ScanNativeForStructs(nb.Body.C); break;
+        case NativeTypeDecl nd: P1NativeType(nd, file); break;
+        case ClassDecl cd:     P1Class(cd, file); break;
+        case ContextDecl ctx:  foreach (var i in ctx.Items) P1Top(i, file); break;   // realm: recurse
+        case ProcessDecl proc: foreach (var i in proc.Items) P1Top(i, file); break;  // process: recurse
+        case FuncDecl fd:      P1Func(fd, file); break;
+        case ExternFuncDecl ed: P1Extern(ed, file); break;
+        case EnumDecl ed:      ... _sym.RegisterEnum(ed.Name, enumNames); break;
+        case UnionDecl ud:     ... _sym.RegisterUnion(ud.Name, [.. ud.Variants]); break;
+    }
+}
+```
+
+For a class, `P1Class` registers the class and then each member: fields, methods and operators. Along the way it catches the declaration-level mistakes. A few real ones:
+
+* Declaring the same type twice → *"type 'Counter' is already declared"*.
+* A field and a method sharing a name → *"'Counter' already declares a member 'n'"*.
+* Two methods with the same name **and** the same parameter types → *"already declares 'Bump' with the same parameter types"*. (The same name with *different* parameter types is fine; those are **overloads**.)
+* A `module` (a stateless bag of functions) declaring a field → *"modules are stateless; use a class for instance state"*.
+
+Notice `SignatureKey.Of(md.Name, md.Params)`. To tell whether two methods are "the same", the collector builds a key from the name plus the parameter types, then checks for duplicates in a set.
+
+The result of all this is a `SymbolTable` object, which will be threaded through the rest of the compiler.
+
+## Naming for C: the `AssignCNames` step
+
+Each symbol also needs a **C name**: the identifier it will have in the generated C. The rules (all in `Mangler.cs`) are simple and predictable:
+
+| Gata thing                              | C name                   |
+| --------------------------------------- | ------------------------ |
+| class `Counter`                         | `gata_Counter`           |
+| method `Counter.Bump`                   | `gata_Counter_Bump`      |
+| free function `Half`                    | `gata_Half`              |
+| allocator for class `Counter`           | `new_Counter`            |
+| destructor of `Counter`                 | `gata_Counter__dtor`     |
+| the kernel `entry func`                 | `gata_kernelspace_main`  |
+| private free function in file F         | `gata_f<hash of F>_Name` |
+| enum member                             | `gata_Color_Red`         |
+| result type for a `throws int` function | `Result_int`             |
+
+The word for transforming names like this is **mangling**. And look at what happens with overloads. If `combine(int, int)` and `combine(int64, int64)` both exist, they can't both be `gata_combine`. So the parameter types get appended: `gata_combine_int_int` and `gata_combine_int64_int64`.
+
+That has a subtle consequence which explains the code's order: **a function's final C name depends on whether it's overloaded, which you can't know until you've seen every declaration.** So `AssignCNames()` is called only at the very end of `Collect`, once the whole directory is complete:
+
+```csharp
+public CollectionResult Collect(List<(string path, Program prog)> programs)
+{
+    foreach (var (path, prog) in programs)
+        foreach (var item in prog.Items) P1Top(item, path);
+    _sym.AssignCNames();      // ← only now do we know which are overloaded
+    return new CollectionResult(...);
+}
+```
+
+> [!NOTE]
+> You'll later see (Chapter 10) that most of these readable names are replaced with short tokens like `__g7` by the Densifier. So why bother with nice mangling? Because it makes the compiler's own debugging output readable, and because some names (like entry points, `@keep` functions and C-visible externs) are preserved exactly.
+
+## Part 2: The contract between the compiler and the runtime
+
+Here's a problem. To compile `new Counter()`, the compiler must emit C that allocates memory. To handle reference counting, it must emit calls to "retain" and "release". To print debug text it must call the platform's print function.
+
+The lazy approach: hardcode those names inside the compiler: `"kmalloc"`, `"gata_retain"`, and so on. That works, but now the compiler is welded to one kernel and one standard library. Want to port to another OS? Change the compiler. Want a different memory allocator? Change the compiler.
+
+Appa takes the opposite approach, and states it in a comment at the top of `Runtime.g`:
+
+> *"The compiler holds no literal runtime C names, it emits whatever symbol carries each `@intrinsic(role)`."*
+
+### Roles and intrinsics
+
+Appa defines a small, closed list of **roles**: jobs it needs done by *someone*. It's a fixed vocabulary in `SymbolTable.cs`:
+
+| Role                                                   | The job                                                               |
+| ------------------------------------------------------ | --------------------------------------------------------------------- |
+| `alloc`                                                | allocate some raw memory                                              |
+| `obj_header`                                           | the little record at the start of every object (refcount, destructor) |
+| `obj_init`                                             | fill in a fresh object's header                                       |
+| `retain`                                               | "+1": someone else holds this object                                  |
+| `release`                                              | "-1": free the object if nobody holds it any more                     |
+| `stringify_int`, `_long`, `_uint`, `_float`, `_char`   | turn a number/char into text (for string interpolation)               |
+| `env_debug`, `env_panic`                               | print a debug message; crash with a message                           |
+| `env_proc_create`, `env_proc_hide`, `env_thread_spawn` | create processes/threads                                              |
+| `env_read`, `env_key_read`, `env_key_pending`          | read input; read one key; ask whether a key is waiting                |
+| `env_alloc`, `env_time`                                | allocate from the platform; read the clock                            |
+
+Then, **libgata** (the standard library, written in Gata) fills each role by tagging a function with an `@intrinsic(role)` annotation. This is the actual code from `libgata/Runtime.g`:
+
+```gata
+@intrinsic(retain)
+void* func retain(void* p) native {
+    if (p && ((gata_obj_ma*)p)->__rc != GATA_RC_STATIC)
+        GATA_RC_INC((gata_obj_ma*)p);
+    return p;
+}
+
+@intrinsic(release)
+void func release(void* p) native {
+    if (!p) return;
+    gata_obj_ma* o = (gata_obj_ma*)p;
+    ...
+    if (GATA_RC_DEC(o) == 0) {
+        if (o->__dtor) o->__dtor(p);
+        _env_free(p);
+    }
+}
+```
+
+When the compiler needs to emit "retain this object", it asks the symbol table "who has the `retain` role?" and writes out *that function's C name*:
+
+```csharp
+// SymbolTable
+public string? IntrinsicOrNull(string role) => Intrinsics.TryGetValue(role, out var n) ? n : null;
+```
+
+The collector fills the `Intrinsics` dictionary in `BindIntrinsics` as it meets annotations. It also guards the contract: an unknown role (`@intrinsic(banana)`) is an error, and binding one role to two different functions is an error.
+
+The beauty is the independence this gives:
+
+* Want a different reference-counting scheme (say, atomic counters)? Change libgata. The compiler doesn't care.
+* Want to check that the standard library is complete? The compiler can verify *every role the runtime needs is filled* (`ValidateIntrinsics`: "reference counting needs the whole set: alloc, retain, release, obj_header, obj_init").
+
+### The layers: libgata, then the environment
+
+Two layers fill in the roles:
+
+```
+ compiler --asks for-->   @intrinsic(alloc)    <-- libgata (Mem.g)
+                                  | calls
+                                  v
+                             _env_alloc        <-- environment file (env.GatOS.g / env.hosted.g)
+                                  | calls
+                                  v
+                          kmalloc / malloc
+```
+
+Here is `libgata/Mem.g`:
+
+```gata
+@intrinsic(env_alloc)
+@extern void* func _env_alloc(usize n);
+@extern void func _env_free(void* p);
+
+@intrinsic(alloc)
+void* func alloc(usize n) {
+    return _env_alloc(n);
+}
+```
+
+`@extern` says "this function exists in C somewhere; I'm only declaring its shape". The one who actually defines `_env_alloc` is the **environment file**, in a `@preamble` block of native C. From `envs/env.GatOS.g`:
+
+```c
+#ifdef GATA_CAP_MEM
+static inline void* _env_alloc(size_t n) { return kmalloc(n); }
+static inline void  _env_free(void* p)   { kfree(p); }
+#else
+...
+```
+
+and from `envs/env.hosted.g`:
+
+```c
+static inline void* _env_alloc(size_t n) { return malloc(n); }
+static inline void  _env_free(void* p)   { free(p); }
+```
+
+Same libgata, same compiler, different environment: kernel allocator on GatOS, ordinary `malloc` on a hosted build. That's the whole portability story. The environment file is called the **floor** for this reason: it's the lowest layer, the one that touches the real platform.
+
+> [!CAUTION]
+> A mistake in the environment file would otherwise only show up as a baffling C-compiler/linker error far downstream. So the pipeline runs `ValidateFloor`, which checks that every `_env_*` function the program actually references is defined in the environment's `@preamble`. It turns a puzzling link error into a clear message: *"the active environment's @preamble provides no definition of '_env_x'; add one (the environment file, not your Gata source, is incomplete)"*.
+
+There's a small subtlety in `FloorName`: for the `env_*` roles, an unbound role is *not* an error. The compiler falls back to a canonical default name (`_env_dbg`, `_env_panic`, ...), because libgata binds those from files that a program might not import.
+
+```csharp
+public string FloorName(string role) => IntrinsicOrNull(role) ?? Roles.FloorDefault(role);
+```
+
+### Built-in types: `@builtin`
+
+A related trick applies to types. Gata has a first-class `String` type, and string literals need to know which C struct a string is. Instead of hardcoding it, `libgata/String.g` declares:
+
+```gata
+@builtin(String)
+class String { ... }
+```
+
+The `@builtin(name)` annotation says "this class *is* the compiler's String". There are four such names: `String`, `StringBuilder`, `Process`, `Thread`. The first two matter for interpolated strings (Chapter 10); the last two are opaque handles resolved to a bare pointer.
+
+### Lifecycle methods
+
+One last small contract: the compiler knows exactly two method names that it calls on your behalf, held in the `Lifecycle` class:
+
+* **`_init`**: the constructor. Called by the generated allocator right after the object is created. (Our `Counter` has one.)
+* **`_deinit`**: the finalizer. Called by the generated destructor just before an object's fields are released.
+
+Everything else about a class is just ordinary methods.
+
+## Recap
+
+* The **symbol table** is the program's directory, built in a first pass (`SymbolCollector`) so that forward references work.
+* The collector also catches **declaration-level errors**: duplicates, fields vs. methods, stateful modules, double-bound intrinsics.
+* C names are assigned **last** (`AssignCNames`), since overload status affects them. Names are **mangled** predictably (`gata_Counter_Bump`).
+* The compiler hardcodes **no runtime names**. It has a closed set of **roles**, filled by libgata via `@intrinsic(role)`, which in turn rest on an **environment file** that touches the real platform.
+* `@builtin` and `Lifecycle` are two more small contracts of the same flavour.
+
+The program is now fully catalogued. The next stage is the big one: checking that the code actually makes sense.
 
 ---
 
