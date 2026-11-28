@@ -16,6 +16,8 @@
 2. [Chapter 1: The Pipeline](#chapter-1-the-pipeline)
 3. [Chapter 2: Loading Files and Following Imports](#chapter-2-loading-files-and-following-imports)
 4. [Chapter 3: The Lexer](#chapter-3-the-lexer)
+5. [Chapter 4: The Parser and the AST](#chapter-4-the-parser-and-the-ast)
+6. [Chapter 5: Scopes and Names](#chapter-5-scopes-and-names)
 
 ---
 
@@ -710,6 +712,465 @@ Let   Ident("Counter")  Ident("c")  Eq  New  Ident("Counter")  LParen  RParen  S
 ```
 
 Nine tokens. There is no structure yet: just a flat list. Nothing says that `Counter c` is "the type and name of a variable", or that `new Counter()` is an expression. Putting structure back into the flat list is the parser's job. That's next.
+
+---
+
+# Chapter 4: The Parser and the AST
+
+The lexer gave us a flat list of tokens. That's like a list of words with no punctuation structure: `Let Ident Ident Eq New Ident LParen RParen Semi`. We humans see "declare a variable named `c` of type `Counter`, set to a new `Counter`". The computer doesn't, yet.
+
+The **parser** turns the flat list into a **tree** that captures how the pieces nest. It's the same thing you did in school when you diagrammed a sentence: *subject, verb, object*.
+
+## Why a tree?
+
+Consider `2 + 3 * 4`. As tokens it's flat: `2 + 3 * 4`. But it doesn't *mean* "add 2 and 3, then multiply by 4" (that'd be 20). It means "multiply 3 and 4, then add 2" (14). That's a fact about *structure*, and structure is naturally a tree:
+
+```
+        +
+       / \
+      2   *
+         / \
+        3   4
+```
+
+The multiplication is nested *inside* the addition. Evaluate from the bottom up and you get the right answer. Every program, however big, has this kind of nested structure: classes contain methods, methods contain statements, statements contain expressions, expressions contain smaller expressions. A tree is the natural way to hold all of it.
+
+This tree has a name: the **AST**, or **abstract syntax tree**. "Syntax tree" because it follows the syntax of your code. "Abstract" because it throws away the boring details: punctuation like `;` and `{`, whitespace, comments. It keeps only the meaning-carrying structure.
+
+## What AST nodes look like in Appa
+
+The AST types live in `src/Syntax/Ast.cs`. They're C# `record`s (a compact way to define a plain data container). Every node carries a `TextSpan` saying where in the file it came from (remember Chapter 3: this is what makes pretty error messages possible).
+
+There are four big families, each with a common base type:
+
+| Family                 | Base type     | Examples                                                                                                                                   |
+| ---------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Top-level declarations | `TopLevel`    | `ImportDecl`, `ClassDecl`, `FuncDecl`, `ContextDecl` (a `realm`), `ProcessDecl`, `EnumDecl`, `UnionDecl`, `NativeBlock`                    |
+| Class members          | `ClassMember` | `FieldDecl`, `MethodDecl`, `OperatorDecl`, `FieldsBlock`                                                                                   |
+| Statements             | `Stmt`        | `LetStmt`, `AssignStmt`, `IfStmt`, `WhileStmt`, `ForStmt`, `ReturnStmt`, `TryCatchStmt`, `MatchStmt`, `DeferStmt`, `ThrowStmt`             |
+| Expressions            | `Expr`        | `IntLitExpr`, `IdentExpr`, `CallExpr`, `MemberAccessExpr`, `BinExpr`, `UnaryExpr`, `NewExpr`, `CastExpr`, `InterpStrExpr`, `CatchCallExpr` |
+| Types                  | `TypeSpec`    | `NamedSpec` (like `int` or `List[int]`), `PtrSpec`, `ArraySpec`, `FuncSpec`                                                                |
+
+A quick reminder on the difference between a **statement** and an **expression**, since it matters everywhere:
+
+* An **expression** *produces a value*: `5`, `a + b`, `c.Value()`, `new Counter()`.
+* A **statement** *does something* but doesn't itself have a value: `let int x = 5;`, `return x;`, `if (...) { ... }`.
+
+The root of the tree for one file is a `Program`:
+
+```csharp
+internal record Program(TopLevel[] Items) { GenericUse[] GenericUses; bool HasScopedRefs; }
+```
+
+It's just the list of the file's top-level things. (`GenericUses` and `HasScopedRefs` are notes the parser makes for later stages; we'll meet them in Chapters 5 and 6.)
+
+## A real example: the tree for one line
+
+Take this line from our example:
+
+```gata
+let int h = Half(c.Value()) catch { assign -1; };
+```
+
+Here's the AST that comes out, drawn as an indented tree:
+
+```
+LetStmt
+|-- Type:  NamedSpec "int"
+|-- Name:  "h"
+`-- Init:  CatchCallExpr
+    |-- Call:  CallExpr
+    |   |-- Callee: IdentExpr "Half"
+    |   `-- Args:
+    |       `-- CallExpr
+    |           |-- Callee: MemberAccessExpr
+    |           |   |-- Object: IdentExpr "c"
+    |           |   `-- Member: "Value"
+    |           `-- Args: (none)
+    `-- Handler: Block
+        `-- AssignValueStmt
+            `-- Value: UnaryExpr (negate)
+                `-- IntLitExpr "1"
+```
+
+Read it like an outline. A `let` statement declares an `int` named `h`. Its initial value is "a call to `Half` with `c.Value()` as an argument, with a catch handler attached". The handler is a block that says "use the value negative one".
+
+The tokens `let`, `=`, `;`, `catch`, `{`, `}` are all gone. Their *meaning* is now captured by which node type we chose and how they're nested.
+
+## How a parser works: recursive descent
+
+There are many ways to build parsers. Appa uses the simplest and most readable: **recursive descent**. The name sounds scary, but the idea is natural:
+
+> **Write one function for each kind of thing in the grammar. Each function reads the tokens it needs, calling the other functions for the pieces nested inside it.**
+
+If a class contains methods, and methods contain statements, and statements contain expressions, then:
+
+* `ParseClassDecl` calls `ParseClassMember` for each method,
+* `ParseClassMember` calls `ParseMethodBody`, which calls `ParseBlock`,
+* `ParseBlock` calls `ParseStmt` for each statement,
+* `ParseStmt` calls `ParseExpr`, and so on.
+
+The functions call each other, and because expressions can contain expressions (`(a + (b * c))`), some of them end up calling themselves, which is the "recursive" in the name. The tree's structure falls directly out of the shape of the call stack.
+
+Here's the simplest function in the parser, the one that drives everything. It's genuinely this short:
+
+```csharp
+public Program ParseProgram()
+{
+    List<TopLevel> items = [];
+    while (!At(TK.EOF)) items.Add(ParseTopLevel());
+    return new Program([.. items]) { GenericUses = [.. _gu], HasScopedRefs = _scopedRef };
+}
+```
+
+"Keep parsing top-level items until we run out of tokens." `ParseTopLevel` looks at the *current token* and decides which kind of declaration this must be:
+
+```csharp
+private TopLevel ParseTopLevel()
+{
+    if (At(TK.Import)) return ParseImport();
+    if (At(TK.AtEnvironment)) { ... return new EnvironmentDecl(...); }
+    ...
+}
+```
+
+and so on: `class` → `ParseClassDecl`, `realm` → parse a realm block, anything that looks like a function → `ParseFreeFuncDecl`.
+
+### The six little helpers
+
+Almost every parser function is built from a handful of tiny helpers that read from the token array (`_tokens`) with a position `_pp`:
+
+| Helper         | What it does                                                                |
+| -------------- | --------------------------------------------------------------------------- |
+| `Cur`          | Look at the current token, without consuming it                             |
+| `Peek(n)`      | Look `n` tokens ahead                                                       |
+| `At(kind)`     | Is the current token of this kind?                                          |
+| `Try(kind)`    | If the current token is this kind, consume it and say yes; otherwise say no |
+| `Expect(kind)` | Consume a token of this kind, or throw a syntax error                       |
+| `Advance()`    | Consume whatever is current                                                 |
+
+With these, parsing a free function's header reads almost like a description of the grammar:
+
+```csharp
+bool isEntry = Try(TK.Entry);              // optional 'entry'
+bool isThrow = Try(TK.Throws);             // optional 'throws'
+TypeSpec? ret = ParseOptionalReturnType(); // optional return type
+Expect(TK.Func);                           // required 'func'
+var name = Expect(TK.Ident).Value;         // required name
+var generics = ParseGenericParamList();    // optional [T, U]
+var parms = ParseParenParams();            // required (params)
+```
+
+Every `Try` is "optional", every `Expect` is "required". That's all there is to it.
+
+## Expressions and the precedence ladder
+
+Statements and declarations are easy to parse because they start with a keyword that tells you what's coming (`class`, `if`, `while`, `return`...). Expressions are the hard part, because `a + b * c` has no keyword to tell you how to group things. The answer is a rule called **precedence**: `*` binds tighter than `+`.
+
+Recursive descent handles precedence with a neat trick: **one function per precedence level, with the lowest-binding operators at the top of the call chain.** Each level handles its own operators, and delegates to the next-tighter level for its operands.
+
+Appa's ladder, from loosest to tightest:
+
+```
+ParseTernary                                             a ? b : c
+`- ParseOr                                               ||
+   `- ParseAnd                                           &&
+      `- ParseBitOr                                      |
+         `- ParseBitXor                                  ^
+            `- ParseBitAnd                               &
+               `- ParseEquality                          == !=
+                  `- ParseRelational                     < > <= >=
+                     `- ParseShift                       << >>
+                        `- ParseAdditive                 + -
+                           `- ParseMultiplicative        * / %
+                              `- ParseAs                 x as int   (a cast)
+                                 `- ParseUnary           -x  !x  ~x
+                                    `- ParsePostfix      x++  x.y  x[i]  f(x)  f(x) catch {}
+                                       `- ParsePrimary   literals, names, (parens), new ...
+```
+
+Here's why this works. To parse `2 + 3 * 4`:
+
+1. We enter at the top and descend all the way down to `ParsePrimary`, which reads `2`.
+2. Back up in `ParseMultiplicative`: is the next token `*`? No, it's `+`. So `2` is returned up.
+3. In `ParseAdditive`: next token is `+`. Consume it, then parse the right side by calling **`ParseMultiplicative`** again.
+4. That descends again, reads `3`, sees `*`, consumes it, parses the right side (`4`) and builds `3 * 4`.
+5. Back in `ParseAdditive`, it builds `2 + (3 * 4)`.
+
+The multiplication ended up nested *inside* the addition, simply because `ParseMultiplicative` sits *below* `ParseAdditive` on the ladder, and so got first crack at the tokens. No special-casing needed: **the order of the functions *is* the precedence table.**
+
+> [!NOTE]
+> Notice that the `as` cast (e.g., `total as int`) binds *tighter* than `*`. So `a * b as int` is `a * (b as int)`. That's a language design choice reflected directly in where `ParseAs` sits on the ladder.
+
+`ParsePostfix` is where the Gata-specific `catch` lives. After it parses a call like `Half(...)`, it checks whether the next token is `catch`, and if so wraps the call in a `CatchCallExpr`. That's how `Half(c.Value()) catch { ... }` ends up as a single expression.
+
+## Making it safe: depth limits
+
+Recursive descent has a classic problem: a hostile (or accidental) input like `((((((((((...` with thousands of open parens would make the parser call itself thousands of times deep, and crash the compiler with a stack overflow. Appa guards against it:
+
+```csharp
+private int _depth;
+private const int MaxDepth = 200;
+
+private void EnterDepth() { if (++_depth > MaxDepth) Fail("nested too deeply"); }
+private void ExitDepth() { _depth--; }
+```
+
+The recursive functions call `EnterDepth()` on the way in and `ExitDepth()` on the way out. Nest more than 200 levels deep and you get a clean "nested too deeply" error instead of a crash.
+
+## Error handling: one error, then stop
+
+The parser **gives up at the first syntax error**. It throws a `ParseException` (the same one the lexer uses), and that's the end of that file.
+
+Why not keep going and report more errors? Because after a syntax error, the parser has lost its place. A missing `}` early on would make every following line look wrong, producing a flood of confusing nonsense errors. Many compilers do clever "error recovery" to resync, but it adds a lot of complexity. Appa trades "more errors per run" for "the one error you do see is trustworthy".
+
+What Appa spends its effort on instead is making that single error message *excellent*. A surprising fraction of the parser's 2,300 lines exists purely to improve diagnostics. A few real examples from the source:
+
+* Writing `public` on a free function (which means nothing) triggers a dedicated message: *"'public' has no meaning on a free function"* with hints: *"a free function is already visible to every file that imports this one"*.
+* Writing the return type *after* the parameters produces *"return type goes before 'func', not after the parameter list"*.
+* If a statement looks like `int x = 5;` (a type, a name, `=`), `LooksLikeMissingLet` spots the pattern and adds the hint *"missing 'let'?"*.
+* If you write `Foo {` where a process declaration was expected, it suggests *"did you forget 'process' before 'Foo'?"*.
+
+This is a big part of what makes a compiler feel friendly. The pattern is always the same: notice the specific mistake, say what you saw, suggest the fix.
+
+## A tricky case: `a[b]` is two different things
+
+Gata uses square brackets for both **indexing** (`list[3]`) and **generic types** (`List[int]`). When the parser sees `Foo[Bar]`, it can't tell which is meant without more information. Is `Foo` a generic type with argument `Bar`, or a variable `Foo` indexed by variable `Bar`?
+
+The solution is a technique called **speculative parsing**: guess one, and if it doesn't work out, rewind and try the other.
+
+`ParseBracketed` takes a snapshot of the parser's position (a `Mark`), tries to read it as a generic type, and if that fails, restores the snapshot (`Rewind`) and reads it as an index instead. Because the parser's whole state is just an integer position into an array, rewinding is trivial and cheap. This is one of the real payoffs of splitting lexing from parsing: the tokens sit in an array, so you can always step backwards.
+
+## Two bookkeeping jobs on the side
+
+While building the tree, the parser also notes down two facts that later stages need and would otherwise have to hunt for:
+
+* **`GenericUses`**: every place you wrote something like `List[int]`, recorded as a `GenericUse(Base, Args, Span)`. The Monomorphizer (Chapter 6) uses this list as its to-do list.
+* **`HasScopedRefs`**: set to true if you ever wrote a scope qualifier (like `kernel.Config`, Chapter 5), so the ScopeBinder knows whether this file needs a rewrite pass.
+
+## Recap
+
+* The parser turns the flat token list into an **AST**: a tree where nesting shows structure.
+* Appa uses **recursive descent**: one function per grammar rule, calling each other.
+* Expressions are parsed with a **precedence ladder**, a chain of functions where tighter-binding operators sit lower.
+* There is a depth limit to avoid stack overflows, and the parser stops at the **first error** but works hard to make that error message useful.
+* The output is a `Program`: the AST for one file, plus notes for later stages.
+
+At this point, Appa has one `Program` per file. But the tree still has plain names in it: `Counter`, `Half`, `Value`. The next stages must work out what each of those names *refers to*. First: making sure no two different things share the same name. On to Chapter 5.
+
+---
+
+# Chapter 5: Scopes and Names
+
+By now Appa has one AST per file, full of names: `Counter`, `Half`, `Value`, `Main`. A very large part of what a compiler does is answering one question over and over:
+
+> **"This name here: what does it refer to?"**
+
+That's called **name resolution**. This chapter covers the first, structural half of it: how Appa decides which *declarations* exist and what each is globally called. The second half (looking up a name *at a use site*, and checking types) belongs to the type checker in Chapter 8.
+
+## First, what is a "scope"?
+
+A **scope** is a region of code in which a name means a particular thing. You already know scopes from everyday programming:
+
+```gata
+int func F() {
+    let int x = 1;
+    if (true) {
+        let int x = 2;    // a *different* x, in the inner scope
+    }
+    return x;             // the outer x: 1
+}
+```
+
+Inner scopes can see out, but outer scopes can't see in. When a name appears, you look in the innermost scope first, then the next one out, and so on, until you find it. This is the same idea as looking for your keys: pockets, then the bag, then the desk, then the house.
+
+Most of the scopes in a program (inside a function body, inside an `if`) are handled by the type checker as it walks through the code. What we're discussing in this chapter is the *bigger* scopes: the ones that organize **declarations**.
+
+## Gata has a flat namespace, mostly
+
+Many languages let you organize code in namespaces: `System.Collections.List`, `std::vector`. Gata mostly doesn't. In Gata, a class called `Counter` is just `Counter`, visible to every file that imports the file it's in. That's it. No `MyCompany.Utils.Counter`.
+
+This was a deliberate simplification that suits whole-program compilation: every name is globally unique, so the compiler never has to track "which Counter?".
+
+But there's one place where the language *does* have something namespace-like, and it's special to operating-system code: **realms**.
+
+## Realms and processes
+
+An OS has two very different worlds in it:
+
+* **The kernel**: runs with full power over the hardware. It manages memory, schedules everything, talks to devices.
+* **Userspace**: where ordinary programs run, with restricted privileges.
+
+Gata makes this split explicit in the language:
+
+```gata
+realm kernel {
+    entry func Main() { ... }       // the kernel's starting point
+}
+
+realm userspace {
+    foreground process App {
+        thread Main { entry func Run() { ... } }
+    }
+}
+```
+
+A `realm` block says "everything declared in here belongs to the kernel (or userspace)". A `process` goes inside a realm and groups **threads**, each with its own `entry func`.
+
+So you can end up with the same *written* name in different places. For example, both the kernel realm and userspace might want to declare their own helper called `Config`, or two different processes might each have a `State` variable. In a purely flat namespace they would collide.
+
+Appa's answer: **give each realm and process its own scope, and make declarations inside them unique by decorating their names**.
+
+## The scope tree
+
+The scopes form a small tree. This tree is built by `ScopeBinder` (in `src/Semantics/ScopeBinder.cs`), using a data structure called `ScopeTree` (`ScopeTree.cs`):
+
+```
+(root)          # ordinary top-level declarations
+|-- kernel      # "realm kernel { ... }"
+|   |-- ProcA   # "process ProcA" inside the kernel realm
+|   `-- ProcB
+`-- userspace   # "realm userspace { ... }"
+    `-- App
+```
+
+Each scope has an integer ID (`ScopeId`; the root is 0). A key trick is **interning**: no matter how many `realm kernel { }` blocks you write, in however many files, they all land in the *same* scope:
+
+```csharp
+public ScopeId Intern(ScopeId parent, string segment, Realm realm)
+{
+    if (_index.TryGetValue((parent.Value, segment), out var existing)) return existing;
+    ...
+}
+```
+
+"Interning" just means "look it up first; only create it if it's new." So three separate files can each add to `realm kernel`, and they're all adding to one kernel scope.
+
+## Making names unique: qualification
+
+Here is the core move. Each scope has a **suffix**:
+
+| Scope                   | Suffix      |
+| ----------------------- | ----------- |
+| root                    | *(none)*    |
+| `kernel` realm          | `@kernel`   |
+| process `P` in `kernel` | `@kernel$P` |
+
+When a declaration lives in a scope, `ScopeTree.Qualify(scope, name)` glues the suffix onto its name:
+
+```csharp
+public string Qualify(ScopeId s, string name)
+{
+    if (s.IsRoot) return name;           // root names are untouched
+    string q = name + Suffix(s);
+    _qualified[q] = new QualifiedName(s, name);   // remember how to undo it
+    ...
+    return q;
+}
+```
+
+So a `class Config` declared inside `realm kernel` is renamed (internally!) to `Config@kernel`. The one declared in userspace becomes `Config@userspace`. They're now different, globally-unique names, and **from this point on, nothing else in the compiler has to know about scopes**. It just sees flat, unique names. That's the whole design: do the scoping work once, up front, then forget about it.
+
+> [!NOTE]
+> Notice the line `if (s.IsRoot) return name;`. If your program doesn't use anything scoped, none of the names change at all, and the generated code is exactly what it would've been before scopes existed. A comment in the source even says that. Programs that don't use a feature don't pay for it.
+
+Of course, that `@` can't appear in a C identifier. When the name eventually becomes C, `Mangler.Sanitize` replaces the suffix with a short hash-based token (`Config_s1a2b3c4d`). The `_qualified` dictionary exists so that when an *error message* needs to print a name, Appa can turn `Config@kernel` back into a friendly `kernel.Config` instead of showing you internals.
+
+## What ScopeBinder actually does
+
+`ScopeBinder.Bind` runs as the very first semantic step. In order:
+
+1. **Build the tree.** For every `realm` block in every file, intern its scope, and for every `process` inside it, intern a child scope.
+2. **Record declarations.** For each declaration (class, function, enum, union...) inside a scope, note "scope S declares written name N, which is globally known as Q" in a `ScopeIndex`.
+3. **Check hygiene.** Run `CheckShadowing` and `CheckOneMeaningPerName` (more below).
+4. **Rewrite.** Walk the AST and replace written names with qualified ones: both in the declarations themselves *and* wherever a type is mentioned. This is done in **two sweeps**, because a declaration can refer to a sibling that's declared further down the same block.
+
+If nothing at all is scoped and nobody wrote a scope qualifier (`HasScopedRefs`, remember that flag from the parser), step 4 is skipped entirely.
+
+For the rewriting, the binder reuses a general-purpose tree-walking helper that the Monomorphizer (next chapter) also uses: the `SubstitutionContext`. It's a good example of Appa's style: write one careful AST walker, then reuse it for different substitutions.
+
+## Lookup: walking outward
+
+When code inside `realm kernel` writes `Depth()`, which `Depth` does it mean? `ScopeIndex.Resolve` answers by walking **outward**:
+
+```csharp
+public string? Resolve(ScopeId from, string written)
+{
+    for (var s = from; ; s = tree.Parent(s))
+    {
+        if (_byScope.TryGetValue(s, out var names) && names.TryGetValue(written, out var q)) return q;
+        if (s.IsRoot) return null;
+    }
+}
+```
+
+Start in the current scope. Does it declare `written`? If so, done. If not, go to the parent. Repeat until the root. If nothing claims it, return `null`, which means "it's an ordinary root-scope name; the normal lookup handles it".
+
+This is the process-then-realm-then-root rule from earlier. And it is **one-directional**: scopes look *outward*, never *inward* or *sideways*. A kernel function can't reach into userspace's declarations by accident.
+
+## Shadowing needs permission: `@shadows`
+
+What if the same name is declared at two levels? Look at a real example from Appa's test suite:
+
+```gata
+int func Depth() { return 1; }          // root
+
+realm kernel {
+    @shadows int func Depth() { return 2; }    // kernel's own version
+    entry func Main() { ... Depth() ... }      // sees the kernel one
+}
+```
+
+Inside the realm, `Depth()` means `Depth@kernel`, which **shadows** the root `Depth` (it hides it from the code inside the realm).
+
+Gata's rule is that shadowing must be *said out loud*, and the check works in **both directions**:
+
+* If you declare `Depth` in a realm while an outer `Depth` is visible (in the root, an enclosing scope, or an imported file) and you did *not* write `@shadows`, `CheckShadowing` raises an error: *"'Depth' shadows the 'Depth' declared in ..."*, with the hint *"write '@shadows' before it if displacing that name is deliberate"*.
+* If you *did* write `@shadows` but there's nothing outside to shadow, that's an error too: *"'Depth' is marked '@shadows' but nothing outside ... declares it"*. A stale annotation is a lie, and the compiler won't let it sit there.
+
+That prevents a very annoying class of bug: you add a function to a realm, it happens to match some far-away name, and silently changes which function a nearby call goes to.
+
+The test comment in the source describes the nice property: *"each level's Depth() is a different function, picked by where the call is written"*, and it all resolves at compile time with no runtime cost.
+
+`CheckOneMeaningPerName` is a companion rule about a single scope: inside one scope, a written name can't be a *type* and also a *function* (or any other mismatched pair), since its meaning would then depend on where you read it. Two functions with the same name are fine (those are **overloads**), and two types with the same name is a plain "duplicate" error, but both are reported elsewhere. (`ScopeTree.SetKind` records "a type", "a function", "a generic type" for each qualified name to make this check possible.)
+
+## Written qualifiers
+
+Sometimes you want to name a specific scope's version explicitly. Gata lets you write the scope path: `kernel.Depth()`, or `::Depth()` to say "start from the root". That's what the `::` token (`ColonColon`) from Chapter 3 is for.
+
+There's one rule about qualifiers, and it's captured in a single tiny function:
+
+```csharp
+// True when 'outer' is 'inner' or encloses it.
+public bool Encloses(ScopeId outer, ScopeId inner) { ... }
+```
+
+You may write a qualifier that names the scope you're in *or one of its ancestors* (outward is a "disambiguator"). You may **not** name a sibling or child scope (inward would be "a new way to see into a sibling"). The comment says exactly that. This keeps realms properly separate.
+
+## Two independent axes: names vs. visibility
+
+There's a conceptual trap worth flagging because it'll show up again at emission time:
+
+* **The name axis** is what we've discussed: scopes that keep *names* from clashing.
+* **The visibility axis** (`Visibility { Shared, Kernel, User }`) answers a different question: *which generated C file does this thing end up in?* Kernel code goes in `kmain.c`, userspace code in `uproc.c`, and library code usable by both can be shared.
+
+A process lives in a realm and *inherits* the realm's visibility instead of declaring its own. `ScopeTree.RealmOf` walks up the tree until it finds a scope that declares one. The two axes are deliberately independent, so a change to one doesn't ripple into the other.
+
+## What's in our example
+
+Our `Counter` class and `Half` function are at the root. They're unchanged. `Main` is in `realm kernel`, so conceptually it lives in the kernel scope; it's an `entry func`, which gets special treatment (its C name will be a fixed value that the boot code looks for; see Chapter 13).
+
+If you want to see the scope system in its full glory, the best real-world example is the Boot fixture's `@shadows` test, which declares `Depth` at four levels.
+
+## Recap
+
+* A **scope** is a region where names mean specific things; scopes nest and lookups walk outward.
+* Gata's namespace is **flat**, except for **realms** and **processes**, which are scopes.
+* `ScopeBinder` interns the scope tree, records declarations, checks shadowing (`@shadows`) and one-meaning-per-name, and **rewrites names to globally unique ones** (`Name@kernel`, `Name@kernel$P`).
+* After this, no later stage needs to know about scopes; names are flat and unique.
+* Name uniqueness (the *name* axis) and which-C-file (the *visibility* axis) are separate.
+
+Names are now unambiguous. The next problem: what do we do about generics?
 
 ---
 
