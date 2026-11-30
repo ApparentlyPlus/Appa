@@ -20,6 +20,8 @@
 6. [Chapter 5: Scopes and Names](#chapter-5-scopes-and-names)
 7. [Chapter 6: Generics and the Monomorphizer](#chapter-6-generics-and-the-monomorphizer)
 8. [Chapter 7: The Symbol Table and the Compiler/Runtime Contract](#chapter-7-the-symbol-table-and-the-compilerruntime-contract)
+9. [Chapter 8: The Type Resolver](#chapter-8-the-type-resolver)
+10. [Chapter 9: The IR](#chapter-9-the-ir)
 
 ---
 
@@ -1613,6 +1615,425 @@ Everything else about a class is just ordinary methods.
 * `@builtin` and `Lifecycle` are two more small contracts of the same flavour.
 
 The program is now fully catalogued. The next stage is the big one: checking that the code actually makes sense.
+
+---
+
+# Chapter 8: The Type Resolver
+
+This is the biggest stage in the compiler: `TypeResolver.cs` alone is over 5,000 lines, more than a fifth of Appa. It's where your program stops being "text that parses" and becomes "code that makes sense".
+
+It does three jobs at once, which is why it's so large:
+
+1. **Name resolution**: for every name in a function body, work out what it refers to.
+2. **Type checking**: make sure every operation is used on the right kinds of values.
+3. **Translation into the IR**: produce the compiler's internal, fully-understood representation of the program (the subject of Chapter 9).
+
+It also acts as a **linter**: it warns about code that is legal but suspicious (unused variables, unreachable code, shadowed names).
+
+## What is "type checking"?
+
+A **type** says what kind of thing a value is: a whole number, a piece of text, a `Counter`. Type checking is catching nonsense *before* the program runs:
+
+```gata
+let int x = "hello";        // a piece of text is not a whole number
+let int y = c.Frobnicate(); // Counter has no method called Frobnicate
+let int z = Half(1, 2);     // Half takes one argument, not two
+```
+
+Without a type checker these would crash at runtime, or worse, quietly do the wrong thing. For OS code, "worse" can mean corrupting kernel memory. So Appa is strict and does this checking at compile time.
+
+> [!NOTE]
+> "Resolving" a name means connecting a *use* to its *declaration*. When the checker sees `c.Bump(10)` it works out: `c` is a local variable of type `Counter` → `Counter` has a method `Bump` → it takes one `int` → `10` is an `int` ✓ → the call returns `void`. All that reasoning happens in a few dozen lines of resolver code.
+
+## The shape of the code
+
+The resolver works top-down, mirroring the shape of a program. The entry point is `Resolve`:
+
+```csharp
+public IrModule Resolve(List<(Program prog, string file)> programs)
+{
+    var module = new IrModule(...);
+    foreach (var (prog, file) in programs)
+        CollectFuncTemplates(prog.Items, Realm.None, file);          // note generic function templates
+
+    foreach (var (prog, file) in programs)
+    {
+        _fileScope = visible.GetValueOrDefault(file, [file]);        // what can this file see?
+        var ctx = new ResolveCtx(file, Realm.None, ...);
+        foreach (var item in prog.Items)
+            ResolveTop(item, ctx, module);                           // one top-level item at a time
+    }
+    DrainGenericInstances(module);                                   // stamp generic functions that were called
+    return module;
+}
+```
+
+From there it fans out, each function calling the next level down:
+
+```
+Resolve
+`-- ResolveTop                # class? function? enum? realm? process?
+    |-- ResolveClass
+    |   |-- ResolveMethod
+    |   `-- ResolveOperator
+    |-- ResolveFreeFunc
+    |-- ResolveProcess
+    |   `-- ResolveThreadEntry
+    |-- ResolveEnum, ResolveUnion
+    `-- ResolveBlock          # the body of every function
+        `-- ResolveStmt       # let? if? for? match? try? ...
+            `-- ResolveExpr   # literal? name? call? binary op? new? ...
+                `-- ResolveIdent, ResolveCall, ResolveBin, ResolveMemberAccess, ResolveNew, ...
+```
+
+If you've read Chapter 4, this should look familiar: it's *another* recursive descent, but instead of walking tokens it's walking the AST.
+
+## The context object: remembering where we are
+
+As the resolver descends, it must remember lots of things. What file are we in? Are we inside an `unsafe` block? Inside a `throws` function? Inside a static method (no `self`)? Inside a loop (so `break` is legal)? What's the function's return type?
+
+All of this travels in one immutable record called **`ResolveCtx`**. Each time the resolver enters something, it makes a modified *copy* with `with`:
+
+```csharp
+var fctx = ctx.WithFunc(fd.Name).WithStatic(true).WithThrowsFunc(fd.Throws).PushScope(isParams: true);
+foreach (var p in fd.Params) fctx.Locals.Declare(p.Name, ResolveType(p.Type), p.IsRef);
+var (body, native) = ResolveBodyOrNative(fd.Body, fctx, ret);
+```
+
+Reading that: "make a context for inside a free function: it's static, it's `throws` or not as declared, and open a new scope containing the parameters. Declare each parameter as a local. Then resolve the body in that context."
+
+The `Locals` is a **scope stack** (the nested-scope idea from Chapter 5, but for local variables): entering a `{` block pushes a scope, leaving pops it. `Locals.Lookup("c")` searches innermost to outermost. `Locals.DeclaredHere("x")` tells you if `x` is already declared in the *current* scope (for catching duplicates).
+
+## Resolving a name
+
+Look at `ResolveIdent`, which handles a bare name like `c` or `Half`. The order in which it searches is a statement about the language:
+
+```csharp
+var local = ctx.Locals.Lookup(name);                       // 1. a local variable or parameter?
+if (local != null) return new IrVar(name, local, ...);
+if (_processState.TryGetValue(name, out var slot)) ...     // 2. a process-level variable?
+if (ClassInScope(name)) return new IrVar(name, IrTypes.ClassRef(name));   // 3. a class name?
+var fsym = LookupFreeFuncVisible(name);                    // 4. a free function?
+if (fsym != null && FuncInScope(fsym)) { ... }
+```
+
+**Local → process variable → class → free function.** Inner beats outer, as we'd expect. And if nothing matches, the resolver doesn't just say "not defined". It tries to give the *most useful* message:
+
+* It's a field you forgot `self.` on → *"'n' is a field; write 'self.n'"*
+* It's a class that exists but isn't visible from this file → *"'Counter' is not in scope; import its module"* (this is where the `visible` sets from Chapter 2 pay off)
+* Otherwise → *"'foo' is not defined"*.
+
+(Elsewhere, such as an unknown method, the resolver adds "did you mean...?" hints using `Suggest.Hints`, which finds the closest real names by edit distance. We'll look at that in Chapter 15.)
+
+Note `ClassInScope(name)`. A class can exist in the program but be in a file you haven't imported. The resolver checks the `_fileScope` (this file's visible-set) so it can distinguish "doesn't exist" from "exists, but you can't see it".
+
+## Resolving a call, and overloads
+
+`ResolveCall` is the longest of the expression handlers because there are so many kinds of calls: `obj.Method(args)`, `Class.StaticMethod(args)`, `Union.Variant(args)` (constructing a union), a bare `f(args)`, calling a function pointer stored in a variable, generic calls with inference, and `File.Function(args)`.
+
+For our line `c.Bump(10)`, it takes the `MemberAccessExpr` path:
+
+1. Resolve the object (`c`) to get its type: `Counter`.
+2. Look up `Counter.Bump` in the symbol table (Chapter 7). If missing → *"'Counter' has no method 'Bump'"* + suggestions from the actual method names.
+3. Check it's an instance method (not static) and that it's accessible (a `private` member can't be used from outside).
+4. Resolve the arguments, pick the overload, check each argument fits.
+5. Build an IR call node.
+
+### Picking among overloads
+
+If there are several functions with the same name, which one does a call mean? Appa scores each candidate by **conversion cost** and picks the cheapest:
+
+```csharp
+private static int? ArgConvCost(IrExpr arg, IrType to)
+{
+    var from = arg.Type;
+    if (from == to) return 0;                                   // exact match: free
+    if (numeric to numeric)
+        return NumRank(from) <= NumRank(to) ? 1 : 2;            // widening costs 1, narrowing costs 2
+    ...
+    return null;                                                // incompatible: not a candidate
+}
+```
+
+So with the Boot fixture's
+
+```gata
+int   func combine(int a, int b)       { ... }
+int64 func combine(int64 a, int64 b)   { ... }
+```
+
+a call `combine(i, i)` with two `int`s costs `0 + 0 = 0` for the first overload and `1 + 1 = 2` for the second (widening `int` to `int64`). The first wins. If two candidates tie on the lowest cost, the call is *ambiguous* and it's an error (`G015`). If none fit at all, *"no overload of 'combine' matches (...)"* (`G016`), and the message lists the argument types you actually passed.
+
+## Operators and numbers
+
+`ResolveBin` handles binary operators (`+`, `==`, `&&`, `<`, ...). Reading its `if` chain from the top tells you what Gata can do:
+
+* `+` where either side is a `String` → string concatenation (calls the String class's `+` operator, converting the other side to a string).
+* Comparing with `null` → allowed for references and pointers.
+* A **class with an operator overload** (`operator +`) → rewrites to a call of that operator's function.
+* Pointer ± number → only inside `unsafe`.
+* `&&` / `||` → both sides must be `bool`.
+* Comparing two unions of the same type → a call to a generated structural-equality function (`WarnOnUnionComparison` also raises a warning here).
+* `<`, `>`... → numeric only.
+* `&`, `|`, `^`, `<<`, `>>` → integers only.
+* Plain arithmetic → both sides must be numeric.
+
+For arithmetic between different number types (`int` + `int64`), Appa uses **numeric rank** to find the common type (the wider of the two), then **inserts explicit casts** so both sides are converted to it:
+
+```csharp
+IrType t = NumRank(left.Type) >= NumRank(right.Type) ? left.Type : right.Type;
+return new IrBinOp(be.Op, InType(left, t), InType(right, t), t);
+```
+
+`InType` wraps an operand in an `IrCast` only if its type differs. The comment on it is telling: *"so the operation runs in the domain Gata said it would rather than the one C's promotions pick."* C has its own sometimes-surprising rules for mixing integer sizes. Appa doesn't trust them, and makes the conversions explicit in the IR so the generated C does exactly what the Gata rules say.
+
+Also checked along the way, as warnings or errors: division by a literal zero, shifting by too many bits, mixing signed and unsigned in a comparison, and adding two `char`s (which almost always means you wanted a string).
+
+## `let` and type inference
+
+`ResolveLet` shows the interplay between a declared type and an initializer:
+
+* `let int h = ...` has a declared type: resolve the initializer **expecting** that type, then check it's assignable.
+* `let h = ...` has no type: infer it from the initializer. Appa won't infer from `null` ("cannot infer a type for 'x' from 'null'") or from a `void` call.
+
+A throws call needs special handling. Its type is not `int` but "a result that might be an `int` or an error". In `ResolveLet` you'll see `init.Type is IrResultType rt ? rt.Inner : init.Type`: when inferring, we want the *inner* type (`int`). And there's a check specific to `catch`: if the handler might finish without giving a value for the variable, you get *"this 'catch' handler can finish without supplying a value for 'h'"* with the hint *"end every path with 'assign <value>;'"*.
+
+Finally, `let` checks scope hygiene: a duplicate in the same scope is an error, a clash with a parameter is an error, but shadowing a variable from an *outer* block is only a **warning**.
+
+## Poison: avoiding avalanches of errors
+
+Here's a problem every type checker faces. Suppose you misspell a variable:
+
+```gata
+let int total = cuont + 1;      // 'cuont' is undefined
+```
+
+After reporting "`cuont` is not defined", what type does `cuont` have? If the checker picked `int`, it'd carry on quietly, fine. But if it said "unknown type", then `cuont + 1` would be flagged, then `total`'s initializer, then everything using `total`... one typo producing fifty errors.
+
+Appa's solution: an **error type**, also called a *poison* value. A bad expression gets the special type `IrType.Error` (or `NamedSpec.Poison`). Rules ignore poison:
+
+```csharp
+var left = ResolveExpr(be.Left, ctx);
+var right = ResolveExpr(be.Right, ctx);
+if (left.Type.IsError || right.Type.IsError) return Poison(be.Span);    // already reported; stay quiet
+```
+
+and in the conversion functions: `if (from.IsError || to.IsError) return 0;` (it fits anything). The first error is reported; everything that depends on it silently becomes poison too. This is the same "don't pile on" principle we saw in the Monomorphizer, and it's the reason Appa can safely report many *independent* errors in one run.
+
+## Linting, throws placement, and definite assignment
+
+Beyond strict correctness, after each function body is resolved, `CheckResolvedBody` runs the "quality" checks:
+
+* **Unused variables** and **unreachable code** (statements after a `return`).
+* **Missing return** on some path in a non-void function.
+* **Definite assignment**: using a variable that might never have been given a value (`let int x; ... use(x)`).
+* **Throws placement**: a call to a `throws` function must either be handled with `catch`, be inside a `try`, or be in a function that is itself `throws` (so the error can propagate). `ForbidNestedThrows` rejects `f(g())` where both throw, since the order of failure would be ambiguous. We'll see why in Chapter 12.
+
+Warnings can be promoted to errors with the `--werror` flag.
+
+## Process variables
+
+One Gata-specific detail: a `process` can have variables shared by all its threads. In the IR those become **statics** (global variables) plus a generated initializer function. The resolver tracks which have been initialized so far (`_processStatePending`) so it can tell you *"process variable 'x' is read before it is initialised"* if you use one before its declaration line.
+
+## The output: IR
+
+Every `Resolve*` method returns an IR node, not an AST node. For example, `ResolveCall` for `c.Bump(10)` returns an `IrInstanceCall` carrying the receiver (`c`), the **final C name** of the function chosen (`gata_Counter_Bump`), the return type (`void`), and the already-checked arguments. The ambiguity is gone: there's no more "which Bump?". There's just one concrete function and its arguments.
+
+That's the real accomplishment of this stage: **every decision that needed context has been made, and recorded in the IR**.
+
+## Recap
+
+* The TypeResolver does name resolution, type checking, linting, and builds the IR, all in one recursive walk over the AST.
+* It threads an immutable **context** (`ResolveCtx`) with a **scope stack** for locals.
+* Names resolve **local → process variable → class → function**; failures produce targeted messages.
+* **Overloads** are chosen by cheapest conversion cost; ties and misses are errors.
+* Mixed number types get explicit casts at the **common (wider) type**.
+* **Poison types** stop one mistake from cascading into dozens of errors.
+* The result is the IR, which is the subject of Chapter 9.
+
+---
+
+# Chapter 9: The IR
+
+We just said that the TypeResolver's output is the **IR**. Time to actually look at it, because everything from here on (Desugar, Dce, Ownership, the Emitter) works on it.
+
+## What is an "IR"?
+
+**IR** stands for **intermediate representation**. It's a form of your program that lives *between* the source code and the final output. The compiler's front end translates Gata into the IR; its back end translates the IR into C.
+
+Why not translate the AST straight to C? Think of the AST and the IR as two different kinds of document:
+
+* The **AST** is a faithful record of **what you wrote**. It still has names that are unresolved (`Bump`, which `Bump`?), operators that haven't been checked, shorthand that hasn't been expanded. It's shaped by Gata's *syntax*.
+* The **IR** is a record of **what you meant**. Every name is resolved. Every expression has a type attached. Every call points at one specific function by its final C name. It's shaped by the compiler's *needs*.
+
+An analogy: the AST is your handwritten lecture notes, full of abbreviations and arrows. The IR is the typed-up, cleaned-up version where every abbreviation is spelled out, which makes it much easier for someone else to work from.
+
+Having a clean IR also means every later stage can be small. `Dce` (dead code elimination) doesn't need to know how to parse Gata, or what an overload is. It just needs "what does this function call?", and the IR answers that directly.
+
+## Everything has a type
+
+The defining feature of the IR is that **every expression node carries its type**. The base class says so:
+
+```csharp
+internal abstract record IrExpr(IrType Type) { ... }
+```
+
+Types are themselves a small family of classes (`src/IR/Ir.cs`):
+
+| IR type                     | What it is                                                            |
+| --------------------------- | --------------------------------------------------------------------- |
+| `IrPrimType`                | a number-ish primitive: `int`, `bool`, `char`, `double`, `usize`, ... |
+| `IrClassRef`                | a reference to a class instance (e.g. `Counter`, `String`)            |
+| `IrEnumType`, `IrUnionType` | an enum; a tagged union                                               |
+| `IrPtrType`                 | a raw pointer `T*`                                                    |
+| `IrArrayType`               | a fixed-size array                                                    |
+| `IrFuncPtrType`             | a function pointer `func(int) -> int`                                 |
+| `IrResultType`              | the result of a `throws` call: "value or error" (Chapter 12)          |
+| `IrVoidType`                | no value                                                              |
+| `IrErrorType`               | the "poison" type from Chapter 8                                      |
+
+Primitive types are driven by one table, `PrimTypes`: for each spelling, its C name, whether it's an integer or float, its numeric **rank** (used for the "wider type wins" rule), and whether it's unsigned. The comment there says it plainly: "adding a primitive is one line that cannot drift across passes".
+
+### Hash-consing: making types comparable by `==`
+
+A neat trick: IR types are **interned** (the fancy name is *hash-consing*). The first time the compiler sees the type `int*`, it creates the object. Every later `int*` is handed back *that same object*:
+
+```csharp
+public static T Intern<T>(T t) where T : IrType => (T)Table.GetOrAdd(t, t);
+```
+
+So to ask "are these two types the same?", the compiler can simply compare two references (`from == to`), and it's both fast and obviously correct. You saw this in Chapter 8's `ArgConvCost`: `if (from == to) return 0;`.
+
+## Expressions
+
+Every kind of computed value gets its own node. The main groups:
+
+| Group        | Nodes                                                                                                                                         |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Literals     | `IrLitInt`, `IrLitFloat`, `IrLitBool`, `IrLitChar`, `IrLitString`, `IrLitNull`                                                                |
+| Names        | `IrVar` (a local), `IrGlobal` (e.g. a process variable), `IrSelfExpr`, `IrEnumConst`                                                          |
+| Access       | `IrFieldLoad` (`obj.field`), `IrIndex` (`arr[i]`), `IrUnionField`                                                                             |
+| Calls        | `IrStaticCall`, `IrInstanceCall`, `IrThrowsCall`, `IrThrowsInstanceCall`, `IrCatchCall`, `IrIndirectCall` (via function pointer), `IrFuncRef` |
+| Operators    | `IrBinOp`, `IrUnaryOp`, `IrPostfix`, `IrTernary`, `IrCast`                                                                                    |
+| Construction | `IrNew`, `IrNewInit` (a `new` plus items to add), `IrStructLit`, `IrArrayLit`, `IrUnionConstruct`                                             |
+| Misc         | `IrInterp` (interpolated string), `IrSizeof`, `IrAddrOf`, `IrDeref`, `IrDefault`                                                              |
+
+Compare `IrInstanceCall` and `IrStaticCall`:
+
+```csharp
+internal record IrInstanceCall(IrExpr Recv, string CName, IrType RetType, List<IrExpr> Args) : IrExpr(RetType);
+```
+
+An instance call is: a **receiver** (the object, `c`), the **C name** of the function chosen, a **return type**, and **arguments**. Notice there's no method *name* to look up anymore. The overload has been picked; the string `CName` identifies one specific C function. (In Chapter 8 we saw `Mangler` build this name; later in Chapter 10 the Densifier will replace it with a short token. Because *everything* referencing a function holds only this string, renaming is a single sweep.)
+
+## Statements
+
+| Group                   | Nodes                                                                                                |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- |
+| Declarations/assignment | `IrDeclVar`, `IrAssign`, `IrExprStmt`, `IrAssignValue` (the `assign v;` inside a `catch`)            |
+| Control flow            | `IrIf`, `IrWhile`, `IrFor`, `IrForIn`, `IrSwitch`, `IrMatch`, `IrBreak`, `IrContinue`, `IrReturn`    |
+| Errors/cleanup          | `IrTryCatch`, `IrThrow`, `IrDefer`                                                                   |
+| Blocks                  | `IrBlock`, `IrUnsafeBlock`                                                                           |
+| Low-level               | `IrGoto`, `IrLabel` (only created later by the Ownership pass), `IrDebug`, `IrPanic`, `IrNativeStmt` |
+
+You can see here which features are **high-level** (they exist in Gata but not in C): `IrSwitch`, `IrMatch`, `IrForIn`, `IrTryCatch`, `IrDefer`, `IrThrow`, `IrCatchCall`, `IrInterp`. Most of the "lowering" work in the next few chapters is about getting rid of these: replacing each one with a combination of the plain nodes (`IrIf`, `IrWhile`, `IrGoto`, ...). The emitter is only able to write the plain ones, and it will throw an `UnreachableException` if one of the high-level ones sneaks through.
+
+## Containers
+
+At the top, the program is held in an `IrModule`:
+
+```
+IrModule
+|-- NativeBlocks               # raw C from `native { }` blocks
+|-- NativeTypes                # raw C structs from `native type`
+|-- Classes                    # each IrClass: fields, methods (IrFunction), operators (IrOperator)
+|-- FreeFunctions              # each an IrFunction
+|-- Enums, Unions
+|-- Processes                  # each IrProcess: IrThreads (each with an entry IrFunction) + state variables
+|-- ArrayTypes, FuncPtrTypes   # the distinct array / function-pointer types used
+`-- Symbols                    # the symbol table from Chapter 7
+```
+
+An `IrFunction` carries its name, its **C name**, return type, parameters, flags (`IsStatic`, `IsEntry`, `IsThrows`, `IsLib`), a **`Visibility`** (which output file it goes to), its body (an `IrBlock`) *or* a raw-C native body (never both), and its annotations.
+
+### Visibility vs. Realm
+
+Remember the two axes from Chapter 5? Here is the visibility side:
+
+```csharp
+internal enum Visibility { Shared, Kernel, User }
+```
+
+`Kernel` things go into the kernel's C file, `User` things into the userspace C file, `Shared` things are usable from both. `IsLib` marks library code (declared outside any realm), which is emitted as `static inline` so each C file gets its own copy (more in Chapter 13).
+
+## Our example, as IR
+
+Here is what the body of our `Main` looks like after the TypeResolver, written in a shorthand (real nodes also carry spans and types everywhere):
+
+```
+IrFunction Main   [entry, Visibility.Kernel]
+  IrDeclVar  c : Counter  =
+      IrNew("Counter", [])
+  IrExprStmt
+      IrInstanceCall( recv = IrVar c,
+                      cname = "gata_Counter_Bump",
+                      ret = void,
+                      args = [ IrLitInt 10 ] )
+  IrDeclVar  h : int  =
+      IrCatchCall(
+          call = IrThrowsCall( cname = "gata_Half",
+                               inner = int,
+                               args = [ IrInstanceCall(recv = IrVar c,
+                                                       cname = "gata_Counter_Value",
+                                                       ret = int, args = []) ] ),
+          handler = IrBlock[ IrAssignValue( IrUnaryOp(neg, IrLitInt 1) ) ],
+          inner = int )
+  IrExprStmt
+      IrStaticCall( cname = "gata_Console_PrintLine",
+                    ret = void,
+                    args = [ IrInterp([ IrLitString "half=",
+                                        IrStaticCall(cname = "gata_Int_ToString",
+                                                     ret = String, args = [ IrVar h ]) ]) ] )
+```
+
+Compare with the source, and you can see what the TypeResolver did: every call names one specific function; the `throws` call is wrapped in a call-with-handler node; `h`'s type is `int` even though `Half` returns a *result*; and `$"half={h}"` is a single `IrInterp` node holding its parts. But nothing is *lowered* yet. We still have `IrCatchCall` and `IrInterp`, which C can't express. That's the next three chapters.
+
+## Walking the IR: IrWalker and IrRewriter
+
+Almost every later pass needs to "visit every node in the module". Instead of making each pass write its own traversal, Appa provides two shared helpers in `src/Lowering`:
+
+* **`IrWalker`**: visits every node, read-only. Used by passes that gather information (e.g. "which functions does this call?").
+* **`IrRewriter`**: visits every node and lets you *replace* them, building a new tree. Used by passes that transform (e.g. the Densifier rewriting every call's `CName`).
+
+A pass overrides only the methods for the nodes it cares about. Look at the Densifier's rewriter, which cares about calls and nothing else:
+
+```csharp
+protected override IrExpr RewriteExpr(IrExpr e)
+{
+    return base.RewriteExpr(e) switch
+    {
+        IrStaticCall sc   => sc with { CName = Map(sc.CName) },
+        IrInstanceCall ic => ic with { CName = Map(ic.CName) },
+        ...
+        var x => x
+    };
+}
+```
+
+`base.RewriteExpr(e)` does the recursion into children for free. The pass only adds "and if it's a call, change the name". The `with` expression makes a modified copy of a record, which is why IR nodes are `record`s: they're **immutable**, so it's safe for several passes to share nodes without worrying about someone else changing them behind their back.
+
+> [!NOTE]
+> There is also a small file called `NodeCoverage.cs`. When a walker or rewriter reaches a node type it has no specific case for, it treats it as "has nothing inside". In debug builds, `NodeCoverage` asserts that this is actually true, and throws if the node does have children. So if someone adds a new node type and forgets to teach the walker about it, a debug build fails loudly instead of a pass silently skipping the node's contents.
+
+## Recap
+
+* The **IR** is a typed, name-resolved version of the program, shaped for the compiler's convenience instead of the programmer's.
+* Every expression has a **type**; types are **interned**, so equality is reference equality.
+* Calls hold the **final C name** of one specific function, so renaming is a simple sweep.
+* Some IR nodes (`IrMatch`, `IrInterp`, `IrCatchCall`, ...) are **high-level** and must be lowered before the emitter can print C.
+* `IrWalker` and `IrRewriter` provide traversal so each pass is small.
+
+Next: the passes that simplify, trim and shorten the IR.
 
 ---
 
