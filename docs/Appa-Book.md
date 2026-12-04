@@ -22,6 +22,7 @@
 8. [Chapter 7: The Symbol Table and the Compiler/Runtime Contract](#chapter-7-the-symbol-table-and-the-compilerruntime-contract)
 9. [Chapter 8: The Type Resolver](#chapter-8-the-type-resolver)
 10. [Chapter 9: The IR](#chapter-9-the-ir)
+11. [Chapter 10: The Cleanup Passes](#chapter-10-the-cleanup-passes)
 
 ---
 
@@ -2034,6 +2035,303 @@ protected override IrExpr RewriteExpr(IrExpr e)
 * `IrWalker` and `IrRewriter` provide traversal so each pass is small.
 
 Next: the passes that simplify, trim and shorten the IR.
+
+---
+
+# Chapter 10: The Cleanup Passes
+
+The TypeResolver gave us the IR. Before memory management and C output, four smaller passes run, each taking the IR in and handing a changed IR out:
+
+```
+ IR --> Desugar --> CapabilityScan --> Dce --> Densifier --> (Ownership)
+        simplify    what does the      delete  shorten
+        syntax      OS need?           unused  names
+```
+
+Each of these is short (100-210 lines), does one thing, and is easy to understand on its own. We'll take them in order.
+
+## Pass 1: Desugar
+
+**Syntactic sugar** is a convenience feature that doesn't add any new power. It's a nicer way to write something you could already write. (The name comes from "sweetening" a language.) To **desugar** is to rewrite the nice version back into the plain version.
+
+Appa desugars three things: `switch`, `match`, and interpolated strings. After this pass, the IR contains only the plain `if`/`else` and function calls that C understands.
+
+The pass is an `IrRewriter` (Chapter 9) that overrides just two methods: one for expressions, one for statements.
+
+```csharp
+protected override IrExpr RewriteExpr(IrExpr e)
+{
+    e = base.RewriteExpr(e);              // first rewrite the children
+    return e is IrInterp ip ? LowerInterp(ip) : e;
+}
+
+protected override IrStmt RewriteStmt(IrStmt s)
+{
+    s = base.RewriteStmt(s);
+    return s switch { IrSwitch sw => LowerSwitch(sw), IrMatch ms => LowerMatch(ms), _ => s };
+}
+```
+
+"Children first" matters: if an interpolated string sits inside a `switch` case, both should be handled, and doing inside-out guarantees the inner ones are done before the outer one.
+
+### `switch` becomes `if / else if`
+
+Gata's `switch` has no fall-through (no accidental running into the next case). So it's exactly an if/else-if chain over the value:
+
+```gata
+switch (x) {
+    case 1, 2 { A(); }
+    case 3    { B(); }
+    default   { C(); }
+}
+```
+
+becomes, in effect:
+
+```gata
+let int __sw0 = x;                   // evaluate the scrutinee once
+if (__sw0 == 1 || __sw0 == 2) { A(); }
+else if (__sw0 == 3) { B(); }
+else { C(); }
+```
+
+Notice the temporary `__sw0`. The `x` expression is evaluated **once**, even if it was a function call with side effects. The temp names `__sw{n}` start with two underscores. User variables are not allowed to (that's what `CheckNotReservedLocal` in Chapter 8 protects), so they can never collide.
+
+The loop in `LowerSwitch` builds the chain **backwards**, from the last case to the first, wrapping each `if` around the `else` that was built so far. That's the natural way to build a nested structure.
+
+### `match` becomes tag tests
+
+A `match` works on a **union**, a value that is "one of several shapes". Here is a small one:
+
+```gata
+union Shape {
+    Circle(double r),
+    Rect(double w, double h),
+    Point
+}
+```
+
+(This is the example from the Gata language book.) In C, a union like that becomes a struct with a **tag** (a number saying which variant is active) and a payload (the fields). Chapter 13 shows the exact struct. Matching on it:
+
+```gata
+double func Area(Shape s) {
+    match (s) {
+        case Circle(r)  { return r * r * 3.14159; }
+        case Rect(w, h) { return w * h; }
+        case Point      { return 0.0; }
+    }
+}
+```
+
+becomes, in effect (variants are numbered in declaration order: Circle 0, Rect 1, Point 2):
+
+```gata
+let Shape __mt0 = s;
+if (__mt0.__tag == 0)      { let double r = <Circle's r from the payload>; return r * r * 3.14159; }
+else if (__mt0.__tag == 1) { let double w = ...; let double h = ...; return w * h; }
+else                       { return 0.0; }
+```
+
+The bindings (`r`, `w`, `h`) become ordinary local variables read straight out of the payload (an `IrUnionField` node).
+
+Look at the last arm: there's no `if` test on it. That's the trick in `closeLastArm`: if the `match` is **exhaustive** (names every variant, no `default`), then once every other variant is ruled out, the last one *must* be the one. So the last arm is a plain `else`, saving a comparison. (The compiler re-checks the exhaustiveness here instead of trusting that the type checker already did, because this pass can also run on IR from a program that had errors.)
+
+### Interpolated strings become string building
+
+Our `$"half={h}"` has two parts: the text `half=` and the value `h` (already converted to a string by the resolver). The rule in `LowerInterp` depends on how many parts:
+
+* **0 parts**: the empty string.
+* **1 part**: just that part.
+* **2 parts**: a single string concatenation, `part0 + part1`.
+* **3 or more parts**: a `StringBuilder`.
+
+Why the special case? Joining N strings with `+` creates a brand new string at every step: `a+b` allocates, then `(a+b)+c` allocates again and copies the first result... For many parts that's wasteful. A **StringBuilder** keeps one growing buffer:
+
+```
+new StringBuilder().Put(a).Put(b).Put(c).ToString()
+```
+
+And here is the contract idea from Chapter 7 again. Where does the compiler find `StringBuilder`, `Put`, and `ToString`? Not hardcoded names: `sym.Builtins[BuiltinTypes.StringBuilder]`, whichever class libgata marked `@builtin(StringBuilder)`. If the library has no such class, the pass falls back to `+`.
+
+> [!NOTE]
+> The pass is called **Desugar** but, as you can see, it is also a **lowering** pass: "lowering" means rewriting a high-level construct into lower-level ones. We use both words. A good way to remember: *sugar* is about convenience for the programmer; *lowering* is about getting closer to what the machine (or C) can express.
+
+## Pass 2: CapabilityScan
+
+This pass is where Appa's whole-program nature starts to pay off in a way that's unusual for a compiler.
+
+### The idea
+
+A GatOS kernel has many subsystems: a memory allocator, a keyboard driver, a timer, a scheduler for multitasking, a framebuffer terminal... If your program is "print 'hello' and halt", you don't need a heap, a scheduler, or a keyboard driver. Including them wastes space and slows boot.
+
+Because Appa sees the *entire* program, it can **prove** what the program does and doesn't need. This pass works that out. The README gives a real measurement: a minimal serial program yields a kernel of around **66 KB**, versus around **218 KB** for a full-featured framebuffer one.
+
+### How it works
+
+It's a graph traversal. Start at the entry points (the kernel's `entry func`, process thread entries, process state initializers, and any `_deinit` methods, because destructors run whenever a reference count hits zero, so nobody "calls" them). Then follow every call to find every reachable function body, and note what the code touches:
+
+```csharp
+protected override void WalkExpr(IrExpr e)
+{
+    switch (e)
+    {
+        case IrNew: Mem = true; break;                      // allocating objects needs a heap
+        case IrNewInit ni: Mem = true; Call(ni.AddCName); break;
+        case IrStaticCall sc: Call(sc.CName); break;        // follow the call
+        case IrInstanceCall ic: Call(ic.CName); break;
+        ...
+    }
+    base.WalkExpr(e);
+}
+
+private void Call(string cname)
+{
+    if (cname == m.Symbols.FloorName(Roles.EnvRead) ||
+        cname == m.Symbols.FloorName(Roles.EnvKeyRead) ||
+        cname == m.Symbols.FloorName(Roles.EnvKeyPending)) Input = true;
+    if (cname == m.Symbols.FloorName(Roles.EnvAlloc)) Mem = true;
+    if (cname == m.Symbols.FloorName(Roles.EnvTime)) Time = true;
+    if (_funcs.TryGetValue(cname, out var f)) Enter(cname, f.Body);   // keep walking into callee
+    ...
+}
+```
+
+Four flags come out:
+
+| Flag      | Set when the reachable code...                   |
+| --------- | ------------------------------------------------ |
+| `Mem`     | uses `new`, or calls the environment's allocator |
+| `Input`   | calls the environment's input or key functions   |
+| `Time`    | calls the environment's clock                    |
+| `Threads` | the program declares any `process`               |
+
+In our example, `new Counter()` sets `Mem`; nothing reads input or time; no processes. Notice again the `FloorName(Roles.EnvRead)` pattern: the scan doesn't know any real C name, only roles (Chapter 7).
+
+### From flags to compiler switches
+
+Later, `Toolchain.ResolveCaps` (Chapter 14) combines these flags with the project's `.gconf` settings and turns them into `-D` flags for GCC: `-DGATA_CAP_MEM`, `-DGATA_CAP_INPUT`, `-DGATA_CAP_THREADS`, `-DGATA_CAP_TIME`. GatOS's C source is full of `#ifdef GATA_CAP_MEM ... #endif` blocks, so the unneeded parts of the kernel simply aren't compiled. The capabilities also imply each other (threads need a heap and input; the clock needs interrupts, which need memory mappings) and those rules are written down in one place, covered in Chapter 14.
+
+If you set `CapabilityDiscovery` to `Off` in the manifest, the scan's findings are ignored and everything is assumed to be needed.
+
+## Pass 3: Dce (dead code elimination)
+
+**Dead code** is code that can never run, or whose results are never used. **Dead code elimination (DCE)** is deleting it. Real programs accumulate a lot of it, especially when you `import` a whole library to use one function from it.
+
+Appa does it at the granularity of **units**:
+
+* A **free function** is one unit.
+* A **whole class** is one unit. (If any method of a class is reachable, the whole class stays. Splitting classes apart would complicate struct layouts and ARC destructors.)
+
+### Starting points ("roots")
+
+The algorithm: mark things as **live**, starting from roots, and follow references. Whatever is never marked is deleted. The roots are:
+
+* All `entry func`s,
+* Each process's state initializer and thread entry functions,
+* The ARC runtime functions (`alloc`, `retain`, `release`, `obj_init`), because the **Ownership** pass is about to invent calls to them that don't exist in the IR yet,
+* Anything marked `@keep`: an escape hatch for things that only native C code references, which DCE can't see,
+* The field types of every union (unions are emitted whole and never pruned).
+
+Then it's the same worklist loop as the Monomorphizer and the capability scan: pop a live unit, scan everything inside it, mark what it references, repeat until the queue is empty.
+
+```csharp
+while (_work.Count > 0)
+    ScanUnit(_work.Dequeue());
+
+return m with
+{
+    Classes       = [.. m.Classes.Where(c => _live.Contains(new UnitKey(c.Name, false)))],
+    FreeFunctions = [.. m.FreeFunctions.Where(f => f.IsEntry || _live.Contains(new UnitKey(f.CName, true)))],
+    ArrayTypes    = [.. m.ArrayTypes.Where(a => _liveComposites.Contains(a.MangledName))],
+    FuncPtrTypes  = [.. m.FuncPtrTypes.Where(f => _liveComposites.Contains(f.MangledName))],
+};
+```
+
+The result is a new module with only the live classes, functions, and the array/function-pointer types still used by something live.
+
+### Why this order?
+
+DCE runs *after* CapabilityScan and *before* the Densifier. Capability scan looks at the same reachability and is independent, so order between those two doesn't matter much. But DCE must come before renaming: there's no point inventing short names for a hundred functions you're about to delete.
+
+## Pass 4: Densifier
+
+After DCE, the module holds only what's needed. The **Densifier** gives it short names.
+
+### Why shorten names?
+
+The names we've been producing are long and readable: `gata_Counter_Bump`, `gata_Half`. In a kernel image, symbol names make binaries bigger, and long names add noise. Densifying replaces them with compact, sequential tokens in base 36:
+
+```
+__g0, __g1, __g2, ..., __g9, __ga, __gb, ..., __gz, __g10, __g11, ...
+```
+
+```csharp
+private string Next()
+{
+    string t;
+    do { t = "__g" + Base36(_seq++); }
+    while (_taken != null && _taken.Contains(t));      // skip any name the program already uses
+    return t;
+}
+```
+
+Base 36 uses digits `0-9` and letters `a-z`, so it's compact. And it's careful: `_taken` holds names that already mean something (e.g. an `@extern` function that happens to be named `__g5`) so a token never collides with one.
+
+### What keeps its name?
+
+Not everything can be renamed. Some names are part of an interface that something *outside* the compiler relies on. `Run()` first builds the `_taken` set of names that must survive:
+
+* `@extern` functions (the linker needs the real name),
+* `entry func`s (the boot code calls them by a fixed name),
+* `@keep` functions and classes (native C text mentions them by name),
+* enums, unions, native types (their names/members are referenced from native C),
+* process state variables and initializers.
+
+Everything else, which is internal methods, operators, plain free functions, and ordinary classes, gets a dense token.
+
+### How the renaming is done
+
+Because every call in the IR holds just a `CName` string (Chapter 9), renaming is a mechanical sweep:
+
+1. Build the map `oldName -> denseToken`.
+2. Use an `IrRewriter` (`CallRenamer`) to rewrite every `IrStaticCall`, `IrInstanceCall`, `IrThrowsCall`, `IrFuncRef`, etc. to the new name.
+3. Rewrite each function's and class's own `CName`.
+4. Also update the intrinsic table, so `retain` is now looked up under its new name (`intrinsics[role] = d`).
+5. Tell `Mangler` about the new class names (`Mangler.SetDense(classTok)`), since later stages ask it for class type names.
+
+### The sourcemap
+
+Of course `__g7` is not helpful when debugging. So the pass also returns a **sourcemap**: a dictionary from each dense token back to its readable name (`__g7 → Counter.Bump`). With `--emit-sourcemap` Appa writes it to a `sourcemap.json` file next to your output, so when GCC or a debugger mentions `__g7` you can look up what it was.
+
+> [!CAUTION]
+> The order **Dce → Densifier → Ownership** is fixed, and Ownership is the reason. Ownership (next chapter) *invents* calls to the `retain` and `release` functions that were never in the IR. If it ran *before* the Densifier, those invented calls would use old names and the rename sweep would have to find and fix them. Running Ownership *after* means it simply asks the (already updated) intrinsic table for the new names.
+
+## What our example looks like now
+
+After these four passes, using readable names (to keep it legible; the real output has tokens like `__g7`):
+
+```
+Main (entry):
+    Counter c = new Counter();
+    Counter.Bump(c, 10);
+    ... Half(Counter.Value(c)) catch { assign -1 } ...
+    Console.PrintLine( "half=" + h_as_string );          <- was an IrInterp; two parts, so '+'
+
+Dropped by DCE:  everything in libgata that nothing here reaches
+Capabilities:    Mem  (because of 'new')
+```
+
+Still to come: the `catch`, and the memory management of `c`.
+
+## Recap
+
+* **Desugar** rewrites `switch`, `match` and interpolated strings into plain `if`/`else`/calls.
+* **CapabilityScan** works out which OS features the program needs by following the call graph, so the kernel can leave out the rest.
+* **Dce** deletes functions and classes that can't be reached from an entry point.
+* **Densifier** replaces readable names with compact base-36 tokens, except for names that must stay stable, and records a **sourcemap**.
+* The order of the passes is deliberate; each one makes the next one's job smaller.
+
+Now we reach the hardest and most interesting pass: **Ownership**, which makes `new Counter()` safe.
 
 ---
 
