@@ -23,6 +23,8 @@
 9. [Chapter 8: The Type Resolver](#chapter-8-the-type-resolver)
 10. [Chapter 9: The IR](#chapter-9-the-ir)
 11. [Chapter 10: The Cleanup Passes](#chapter-10-the-cleanup-passes)
+12. [Chapter 11: Memory Management and the Ownership Pass](#chapter-11-memory-management-and-the-ownership-pass)
+13. [Chapter 12: Errors, `throws`, `try`/`catch` and `defer`](#chapter-12-errors-throws-trycatch-and-defer)
 
 ---
 
@@ -2332,6 +2334,476 @@ Still to come: the `catch`, and the memory management of `c`.
 * The order of the passes is deliberate; each one makes the next one's job smaller.
 
 Now we reach the hardest and most interesting pass: **Ownership**, which makes `new Counter()` safe.
+
+---
+
+# Chapter 11: Memory Management and the Ownership Pass
+
+Our example program says `new Counter()`. That asks the computer for a chunk of memory. But who gives it back? If nobody does, a long-running program (like an operating system) eventually runs out of memory. If someone gives it back **too early**, and the program uses it afterwards, you get a crash or corrupted data, one of the nastiest classes of bug there is.
+
+Managing this correctly is the single hardest thing a language runtime does, and it's what the biggest, most intricate lowering pass in Appa (`Ownership.cs`, about 1,200 lines) is for.
+
+## Three ways to manage memory
+
+1. **Manual** (C): you call `malloc` and `free` yourself. Fast and simple, but it's *very* easy to forget a `free` (leak), free twice (crash), or use something after freeing it.
+2. **Garbage collection** (Java, Go, Python): a runtime component periodically scans memory to find what's no longer used. Convenient, but it needs a sizable runtime, can pause your program, and is hard to run inside a kernel.
+3. **Reference counting** (Swift, Objective-C; Python does it too): every object keeps a **count** of how many things currently point at it. When the count hits zero, nobody can reach it, and it's freed on the spot.
+
+Gata uses the third, and calls it **ARC**, *automatic reference counting*, where "automatic" means *you* don't write the counting; the compiler does. That's the job of the Ownership pass.
+
+An analogy: think of a lit room in a shared office. Everyone who walks in **retains** the room (+1 person inside). Everyone who leaves **releases** it (-1). When the last person leaves and the count reaches zero, the lights go off. Nobody has to appoint a "light-switch person"; the rule alone makes it correct, as long as everyone follows it every single time.
+
+The compiler's job is to be the world's most reliable office worker: insert every "walk in" and "walk out" so that none is forgotten.
+
+## The runtime half: what a counted object is
+
+Every class instance carries a small header as its first field. You saw its definition in `libgata/Runtime.g` (Chapter 7):
+
+```gata
+@intrinsic(obj_header)
+native type obj {
+    gata_Fn_void__void_p __dtor;   // every class's destructor. NULL if it has none
+    size_t                __rc;    // strong reference count (GATA_RC_STATIC marks a static object)
+}
+```
+
+and three tiny functions that the compiler calls but doesn't define:
+
+* **`obj_init(o, dtor)`**: sets the count to 1 (the creator owns the first reference) and stores the destructor.
+* **`retain(p)`**: count + 1.
+* **`release(p)`**: count - 1; **if it reached 0**, call the destructor (which releases the object's own fields), then free the memory.
+
+String literals use a trick: their count is a special sentinel value (`GATA_RC_STATIC`), and `retain`/`release` leave objects with that value untouched. So `"hello"` can live in the program's read-only data and never be freed.
+
+When the program has any `process`es (threads), the counting uses atomic CPU instructions (safe across threads); with a single thread it uses plain, faster increments. This switch is `GATA_RC_ATOMIC`, which the emitter and toolchain define based on whether processes exist.
+
+> [!NOTE]
+> Everything above lives in **libgata**, written in Gata with a little C. The compiler only knows the *roles* (`retain`, `release`, ...). This chapter is about the **compiler half**: deciding *where* to call them.
+
+## What's "managed"?
+
+Not everything is reference counted. `ManagedTypes` (a 70-line helper) answers the question:
+
+* Every **class instance** is managed, except `module`s (stateless bags of functions, never instantiated). That includes `String`.
+* A **union** is managed if any of its variants holds a managed value (and if a union holds a managed union, it's managed too; that's the small worklist in the constructor).
+* **Primitives**, **raw pointers**, and **fixed arrays** are not managed. The code comment is explicit that arrays are "raw storage the author counts by hand".
+
+So `int h` is untouched. `Counter c` gets counted.
+
+## The core idea: ownership
+
+Here's the mental model that makes the rest of the pass make sense. Every reference-counted value that a variable holds is **owned**: the variable holds exactly one of the counts (a "+1"). When that variable goes out of scope, it must give its +1 back.
+
+The Ownership pass classifies every expression:
+
+* A **producer** gives you a fresh +1 that nobody else owns. `new Counter()` is a producer. So is a string literal, and so is any call returning a managed value (the function's return convention is "I hand you a +1").
+* A **borrowed** value is just a reference you look at, owned by someone else, a variable, a field. If you want to *keep* it, you must retain it (get your own +1).
+
+From that, the rules are almost mechanical:
+
+| Situation                                   | What the pass emits                                                                             |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `let Counter c = new Counter();`            | Nothing extra. The producer's +1 becomes `c`'s +1. Remember `c` as an **owner** in this scope.  |
+| `let Counter d = c;`                        | `c` is borrowed, not a producer. **Retain** it: `d = retain(c)`. Now both own a count.          |
+| Scope ends                                  | **Release** every owner declared in it, **in reverse order**.                                   |
+| `c = something;`                            | Evaluate the new value (+1) into a temp, **release the old** value of `c`, then store the temp. |
+| `return c;`                                 | Retain (since `c` is borrowed), stash in a temp, release the scope's owners, return the temp.   |
+| `Bump(c, 10)`                               | Passing `c` as an argument: it's only borrowed for the call. No retain, no release.             |
+| A producer used as an argument or discarded | Hoist into a temp, use it, release it at the end of the statement.                              |
+
+Let's see a few of these as real code.
+
+## Walkthrough 1: the lifetime of `c`
+
+Our `Main`, ignoring the `throws` part for now:
+
+```gata
+let Counter c = new Counter();
+c.Bump(10);
+...
+}   // end of the block
+```
+
+becomes (in readable C-ish form):
+
+```c
+Counter* c = new_Counter();       // new returns a +1; c owns it
+Counter_Bump(c, 10);              // borrowed: no counting
+...
+release(c);                       // end of scope: give the +1 back → count 0 → destructor → free
+```
+
+Behind `new_Counter()`: allocate, set the header (count 1), run `_init`. After `release(c)`: count goes 1 → 0, `__dtor` is called (releasing any managed *fields* the object holds), and then the memory is freed. The programmer wrote none of this.
+
+## Walkthrough 2: assignment (and why a temp)
+
+```gata
+c = new Counter();         // c already owns one
+```
+
+The pass lowers this in `LowerAssign`:
+
+```c
+Counter* __asg1 = new_Counter();     // the new value, +1
+release(c);                          // drop the old one
+c = __asg1;                          // install the new one
+```
+
+Why the temporary? Consider `c = c;` (or `a = a.next`, an assignment where the new value *depends on the old*). If we released the old value first and the new value was reached *through* it, we'd free the very thing we were about to store. By evaluating the new value first, into a temp, the order is safe. The pass's comment about this: *"through a temp so that self-assignment does not free the value being stored"*.
+
+## Walkthrough 3: return
+
+```gata
+Counter func Make() {
+    let Counter c = new Counter();
+    return c;
+}
+```
+
+`c` is a borrowed variable and we're returning it out of the function, but `c` itself is about to be released at the end of the scope. So the pass must give the caller their own count:
+
+```c
+Counter* Make(void) {
+    Counter* c = new_Counter();       // +1 (c's)
+    Counter* __ret0 = retain(c);      // +1 (the caller's), count is now 2
+    release(c);                       // c goes out of scope, count is now 1
+    return __ret0;                    // the caller owns the remaining +1
+}
+```
+
+The order matters. `LowerReturn` evaluates the return value (consuming a +1), *then* releases all owners, *then* returns. Doing it any other way risks freeing the object before returning it. (If the returned expression had been a producer like `return new Counter();`, there'd be no retain and no `c` to release: the +1 simply flows straight out.)
+
+## Temporaries in the middle of expressions
+
+Reference counting gets tricky with expressions that create values you never name:
+
+```gata
+Console.PrintLine(MakeGreeting().ToUpper());
+```
+
+`MakeGreeting()` returns a fresh `String` (+1). Nobody holds it in a variable. After `ToUpper()` runs, who releases it? The Ownership pass makes the invisible visible: it **flattens** the expression, hoisting each producer into a named temp, and releases the temp when the whole statement is done:
+
+```c
+String* __a0 = MakeGreeting();        // +1, hoisted
+String* __a1 = ToUpper(__a0);         // +1, hoisted
+PrintLine(__a1);
+release(__a0);                         // end of statement
+release(__a1);
+```
+
+Two helper lists in the source do this bookkeeping: `_pre` collects the hoisted statements "to run before", and `_cl` ("cleanup") collects the temps "to release after". Each lowering routine notes the list lengths on entry and drains back to them on exit, a neat way to make the bookkeeping nest correctly.
+
+`Flatten` and `Consume` are the two workhorse functions:
+
+```csharp
+private IrExpr Consume(IrExpr e)
+{
+    IrExpr s = Flatten(e, true);
+    return IsManaged(e.Type) && !IsProducer(e) && !_inUnsafe ? Retain(s) : s;
+}
+```
+
+"`Consume`: produce a value that the caller will own (+1). If the expression already produces a +1, great; if it's merely borrowed, retain it." `Flatten(e, owned: false)` means "I only need to look at this; hoist producers into temps that get released later."
+
+## Leaving a scope early: break, continue, return, throw
+
+The end of a block isn't the only way out. A `return` in the middle, a `break`, a `continue`, or a `throw` all leave scopes early, and each must release the owners of **every scope being exited**, but *not* the scopes it stays inside.
+
+That's what the `Frame` stack is for. A **frame** represents one lexical scope and holds:
+
+```csharp
+private sealed class Frame
+{
+    public List<(string Name, IrType Type)>? Owners;   // variables to release on exit
+    public List<IrStmt>? Defers;                       // deferred actions (Chapter 12)
+    public bool Loop;                                  // is this a loop body?
+    public bool Try;                                   // is this a try block?
+}
+```
+
+* `return` releases frames all the way out (`ReleaseForExit(outs, _ => false)`; it never stops).
+* `break` and `continue` release frames only up to the nearest **loop** frame (`f => f.Loop`).
+* A `throw` inside a `try` releases up to the nearest **try** frame (`f => f.Try`).
+
+The same `ReleaseFrame` function does the work at normal exit and early exit, so there's one place to get right.
+
+## `unsafe`: stepping outside the rules
+
+Sometimes you need to manage lifetimes by hand, for example, `List[T]`'s own implementation, which holds a raw array of elements and calls `release(self.data[i])` itself (in the `_deinit` of `libgata/List.g`). Gata offers `unsafe { }` blocks for that. Inside one, the Ownership pass **stops**: no owner tracking, no consume-retains, no hoisting (`_inUnsafe`). You take over, and the compiler trusts you. When control leaves the block via `return`/`break`, the *enclosing* safe frames still get released.
+
+## Memory cycles
+
+Reference counting has one famous weakness: **cycles**. If A holds a reference to B and B holds a reference to A, both counts stay at least 1 forever even when nothing else can reach them. Nobody ever frees them.
+
+Appa can't fix that (no garbage collector), but it detects likely cycles at compile time: `WarnReferenceCycles` in the pipeline runs **Tarjan's algorithm** (a classic algorithm for finding groups of mutually-reachable nodes, called strongly connected components) over the "class A has a field of class B" graph and emits warning `G101` for each cycle it finds. It's a warning, not an error: some cycles are intentional or broken by hand.
+
+## Where this sits in the pipeline
+
+Why is ARC a separate IR-to-IR pass instead of something the C emitter does while printing? A note in `Flatten`'s comment says it "mirrors the emitter's former EmitExprH", in an earlier version, this logic *was* in the emitter. The source doesn't spell out why it moved, but the benefits are easy to see:
+
+* The emitter is dumb and simple: print each node.
+* The ARC logic is testable on its own, looking at the IR before and after.
+* It runs **after the Densifier**, so the calls it creates use already-final names (Chapter 10).
+
+## Recap
+
+* Gata uses **ARC**: each object has a count, and the compiler inserts `retain`/`release`.
+* A **producer** hands you a +1; **borrowed** values need a retain if you keep them.
+* Variables **own** their value; leaving a scope releases owners in reverse order.
+* Assignment, return, temporaries, and early exits each have a lowering recipe, all built on a stack of **frames**.
+* `unsafe` turns the machinery off; cycles are detected as warnings.
+
+The same pass also handles the other thing C doesn't have: errors. That's next.
+
+---
+
+# Chapter 12: Errors, `throws`, `try`/`catch` and `defer`
+
+C has no exceptions. A C function that can fail usually signals failure through its return value (`-1`, `NULL`) and a global like `errno`, and the caller has to remember to check. Forget, and the error silently becomes a wrong answer.
+
+Gata gives you a proper language feature for failure, and Appa's job is to lower it into plain C. This is handled by the same Ownership pass as Chapter 11, which is no accident: **failure is just another way of leaving a scope early**, and leaving scopes early is exactly what the frame machinery already handles.
+
+## The Gata side
+
+Our example has all three pieces:
+
+```gata
+throws int func Half(int x) {
+    if (x % 2 != 0) { throw; }          // fail
+    return x / 2;                        // succeed
+}
+
+...
+let int h = Half(c.Value()) catch { assign -1; };    // handle failure on the spot
+```
+
+The rules:
+
+* A function marked **`throws`** may fail. `throw;` is how it fails. Note there's no error *value* attached: a failure is just "it didn't work".
+* A caller **must** deal with that: either **`catch`** it right at the call (`... catch { ... }`, where `assign v;` supplies a replacement value), or wrap statements in **`try { ... } catch { ... }`**, or be a `throws` function itself so the failure passes up to *its* caller.
+* The type checker (Chapter 8) enforces this. A `throws` call that isn't handled is a compile error, which is the whole point.
+
+## Lowering strategy: return a struct
+
+Since C functions return one value, Appa makes a `throws` function return a **struct** that holds the value *and* a flag:
+
+```c
+typedef struct { int32_t value; bool has_error; } Result_int;
+```
+
+(There's one for each distinct inner type: `Result_int`, `Result_Counter`, ... A `throws` function with no return value uses `int` as its inner type; `void` folds to `int`. The typedefs are written by `Emitter.EmitResultTypedefs`.)
+
+In the IR, this is `IrResultType`: when you saw the type of `IrThrowsCall` in Chapter 9, its type is `Result(InnerType)`. The Ownership pass then makes the two sides of the contract concrete.
+
+### The callee: `Half`
+
+```gata
+throws int func Half(int x) {
+    if (x % 2 != 0) { throw; }
+    return x / 2;
+}
+```
+
+- `throw;` becomes "release everything owned, then return an error Result".
+- `return v;` becomes "return a success Result containing `v`".
+
+In sketch form (we'll use `Result_int` for the type):
+
+```c
+Result_int Half(int x) {
+    if ((x % 2) != 0) {
+        return (Result_int){ .has_error = true };           // value omitted: C zero-fills it
+    }
+    int __ret0 = (x / 2);
+    return (Result_int){ .value = __ret0, .has_error = false };
+}
+```
+
+In the source these are `ErrorResult()` and `OkResult(...)`, built as `IrStructLit` nodes. A `throws` function that falls off its end without an explicit `return` gets an ok-result `return` added automatically (`LowerFunction`).
+
+### The caller: three shapes
+
+How the call site is lowered depends on how the failure is handled.
+
+#### Shape 1: propagate (no handler, no `try`)
+
+```gata
+throws int func Quarter(int x) {
+    let int h = Half(x);        // no catch: failure passes up
+    let int q = Half(h);
+    return q;
+}
+```
+
+The first line becomes:
+
+```c
+Result_int __res_h = Half(x);
+if (__res_h.has_error) {
+    /* release this function's owners */
+    return (Result_int){ .has_error = true };       // pass the failure to *our* caller
+}
+int h = __res_h.value;
+```
+
+That block is `ThrowsCheck`, and look at what it is: "if the call failed, do what `throw;` does". Failure propagates one level at a time up the call stack, with each function releasing its own owners on the way. It's roughly the manual error-checking convention in C, written for you and never forgotten.
+
+#### Shape 2: inline `catch` (our example)
+
+```gata
+let int h = Half(c.Value()) catch { assign -1; };
+```
+
+`LowerCatchDecl` turns this into a bare declaration followed by an if/else on the Result:
+
+```c
+int h;                                          // declared first, so both arms store into it
+Result_int __res_h = Half(Counter_Value(c));
+if (__res_h.has_error) {
+    h = -1;                                     // the handler body; 'assign -1' became a store
+} else {
+    h = __res_h.value;                          // success: take the value
+}
+```
+
+The source comment explains why the variable is declared first: it keeps `h` owned by the *enclosing* block, "the whole point, since a try would trap it". (Declaring it inside a branch would end its lifetime too early.) For managed values (like `let Counter got = MaybeCounter(t) catch { assign new Counter(); };`) the declaration starts as `NULL`, so the failure path never releases garbage, and `assign` consumes a +1 into the variable just as the success branch's call already did.
+
+The handler is lowered in its own frame, so anything it declares gets released at the end of the handler.
+
+#### Shape 3: `try { } catch { }`
+
+```gata
+try {
+    let Counter q = MaybeCounter(u);
+    caught += q.Value();
+}
+catch { caught += 1; }
+```
+
+This one needs a *jump*, because a failure can happen anywhere in the middle of the `try` block and execution has to leave that block and land in the handler. C has `goto` for exactly this. The pass emits two labels, numbered per `try` (`tc.Seq`):
+
+```c
+{
+    bool __has_error = false;
+    Result_Counter __res_q = MaybeCounter(u);
+    __has_error = __res_q.has_error;
+    if (__has_error) {
+        /* release owners inside the try */
+        goto __catch_3;
+    }
+    Counter* q = __res_q.value;
+    caught += Counter_Value(q);
+    release(q);
+    if (__has_error) goto __catch_3;
+}
+goto __end_3;
+__catch_3:;
+{
+    caught += 1;
+}
+__end_3:;
+```
+
+This is `LowerTryCatch`. The structure is:
+
+1. A flag `__has_error`, declared at the top of each `try`.
+2. Every throwing call inside sets the flag, and if set, **releases only the scopes inside the try** (`ReleaseForExit(branch, f => f.Try)`) and jumps to `__catch_N`.
+3. If the try block completes normally, jump over the handler to `__end_N`.
+
+Notice what `goto` is doing here that you were told never to do in school: it's perfectly appropriate as a *compiler output* for structured error handling. Programmers don't write it; the compiler writes it, in a rigidly consistent pattern.
+
+> [!NOTE]
+> The `try` frame is the reason the `Frame` class has a `Try` flag (Chapter 11). A failure in the `try` releases frames *out to the try boundary*, whereas an uncaught failure in a function releases frames all the way out. Same machinery, different stopping point.
+
+## Why throwing calls can't nest
+
+Look back at Chapter 8: `ForbidNestedThrows` rejects something like `f(g())` when both throw. Now the reason is clear. The lowering gives each throwing call its own temp `__res_*` and a check right after it. A throwing call buried inside another expression has nowhere for that check to go, since the outer expression would be evaluated with a half-computed argument. So Gata's rule is simple: **a throwing call must be the whole right-hand side of a `let`, an assignment, or a statement.** If you want to combine them, bind the inner one to a variable first.
+
+## `defer`: run this when I leave
+
+The last feature in this family. `defer` schedules an action to run when the current scope exits, however it exits:
+
+```gata
+int func DeferAndReturn(int k) {
+    let Counter c = new Counter();
+    c.Bump(k);
+    defer { let Counter shadow = new Counter(); shadow.Bump(1); }
+    if (k % 2 == 0) { return c.Value(); }
+    return 0;
+}
+```
+
+(That's lightly adapted from the Boot fixture, whose comment notes it was "the shape that used to fault the compiler outright, and whose deferred action must still run exactly once per exit".)
+
+There are *two* exits from this function (two `return`s), and the deferred block must run on both. The implementation reuses the frame machinery from Chapter 11. `LowerDefer` doesn't emit anything at the `defer` statement; it just **registers the action in the current frame**:
+
+```csharp
+public void AddDefer(IrStmt action)
+{
+    Defers ??= [];
+    Defers.Insert(0, action);     // insert at the front: last deferred runs first
+}
+```
+
+Then, wherever a frame is released (normal end of scope, or any early exit), `ReleaseFrame` first splices the deferred actions in, then releases the owning locals:
+
+```csharp
+private void ReleaseFrame(Frame f, List<IrStmt> outs)
+{
+    if (f.Defers != null)
+        foreach (var action in f.Defers) LowerStmt(action, outs);     // run defers first (last-in, first-out)
+    if (f.Owners != null)
+        for (int i = f.Owners.Count - 1; i >= 0; i--)
+            outs.Add(ReleaseStmt(new IrVar(f.Owners[i].Name, f.Owners[i].Type)));   // then release locals, reverse order
+}
+```
+
+Two details worth noting:
+
+* **Order:** defers first, locals second. A deferred action can therefore still *use* a local variable before ARC touches its count. The comment says so: *"that order so a defer can still use a local before ARC touches its refcount."*
+* **The action is copied at every exit.** The deferred block is re-lowered at each splice site (`LowerStmt(action, outs)` runs again each time), so each copy gets its own fresh temp names. Our function above ends up with the shadow block's code appearing twice in the C output: once before each `return`.
+
+This is exactly how C++ destructors and Go's `defer` are conceptually implemented: not with magic at run time, but by copying the cleanup code to every place the scope can be left.
+
+## Putting it together for `Main`
+
+Let's combine this chapter and the last for our example's `Main`, in readable sketch form after the Ownership pass:
+
+```c
+void Main(void) {
+    Counter* c = new_Counter();                       // +1, c owns it
+    Counter_Bump(c, 10);
+
+    int h;
+    Result_int __res_h = Half(Counter_Value(c));
+    if (__res_h.has_error) { h = -1; }
+    else                   { h = __res_h.value; }
+
+    String* __a0 = GATA_STRLIT(String, "half=");      // the literal: a producer, hoisted
+    String* __a1 = Int_ToString(h);                   // h as a string
+    String* __a2 = String_add(__a0, __a1);            // the Desugar'd interpolation: one '+'
+    Console_PrintLine(__a2);
+    release(__a0);                                     // end of statement: release the temps
+    release(__a1);
+    release(__a2);
+
+    release(c);                                        // end of scope: release the owner
+}
+```
+
+(The string `"half="` is a static literal with the sentinel count, so retain/release on it do nothing; the concatenated result is a fresh string that must be released.)
+
+That is the whole front end. From here, the program is simple enough that printing C is nearly mechanical.
+
+## Recap
+
+* A `throws` function returns a **`Result_T` struct**: `{ T value; bool has_error; }`.
+* `throw;` returns an error Result (after releasing owners); `return v;` returns an ok Result.
+* A call site is lowered one of three ways: **propagate** (check, and return an error Result), **inline `catch`** (if/else on the Result), or **`try`/`catch`** (flag + `goto` to labels `__catch_N`/`__end_N`).
+* Throwing calls can't be nested inside other expressions, because each needs its own check.
+* **`defer`** actions are registered on the current frame and copied into every exit path, before the locals are released.
+
+Now we have an IR that C can express. Time to write C.
 
 ---
 
