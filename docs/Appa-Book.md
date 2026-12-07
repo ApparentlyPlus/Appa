@@ -25,6 +25,8 @@
 11. [Chapter 10: The Cleanup Passes](#chapter-10-the-cleanup-passes)
 12. [Chapter 11: Memory Management and the Ownership Pass](#chapter-11-memory-management-and-the-ownership-pass)
 13. [Chapter 12: Errors, `throws`, `try`/`catch` and `defer`](#chapter-12-errors-throws-trycatch-and-defer)
+14. [Chapter 13: Emitting C](#chapter-13-emitting-c)
+15. [Chapter 14: The Toolchain, the CLI and `.gconf`](#chapter-14-the-toolchain-the-cli-and-gconf)
 
 ---
 
@@ -2804,6 +2806,532 @@ That is the whole front end. From here, the program is simple enough that printi
 * **`defer`** actions are registered on the current frame and copied into every exit path, before the locals are released.
 
 Now we have an IR that C can express. Time to write C.
+
+---
+
+# Chapter 13: Emitting C
+
+We have arrived at the back end. The IR is now "flat": no `match`, no `throws`, no `defer`, no interpolation. Every memory operation is an explicit call. Every name is final. All that's left is to *print it as C*.
+
+This is the job of two classes: the **Emitter** (`Emitter.cs`, 1,600 lines) turns the IR into C text; the **Layout** (`Layout.cs`, 176 lines) arranges that text into files.
+
+## The Emitter's philosophy: be boring
+
+By design, the Emitter makes **no decisions**. Every difficult question, which overload? does this need a retain? what happens on failure?, was answered earlier and recorded in the IR. The Emitter's job is a mechanical translation, one IR node to one piece of C. You can see this in its statement dispatcher:
+
+```csharp
+private void EmitStmt(IrStmt s, CodeWriter w)
+{
+    switch (s)
+    {
+        case IrGoto g:       w.Line($"goto {g.Label};"); break;
+        case IrLabel l:      w.Line($"{l.Name}:;"); break;
+        case IrBlock b:      EmitBlock(b, w); break;
+        case IrDeclVar dv:   EmitDeclVar(dv, w); break;
+        case IrReturn rs:    ... "return " + expr + ";" ...
+        case IrBreak:        w.Line("break;"); break;
+        case IrIf ifs:       EmitIf(ifs, w); break;
+        case IrWhile ws:     ...
+        case IrFor fr:       EmitFor(fr, w); break;
+        default: throw new UnreachableException($"[Emitter] unhandled IrStmt: {s.GetType().Name}");
+    }
+}
+```
+
+Look at the `default`. Remember Chapter 9: high-level nodes like `IrMatch` must have been lowered by now. If one slipped through, the Emitter crashes with a clear message instead of guessing. That's a deliberate "fail loudly" check that the earlier passes did their job.
+
+## Output buffers: ten `CodeWriter`s
+
+A `CodeWriter` is a small helper that accumulates lines of text with automatic indentation (`Line`, `Block`, `Braces`). The Emitter creates **ten** of them:
+
+```csharp
+private readonly CodeWriter _sharedH = new();
+private readonly CodeWriter _kPre = new(), _kTypes = new(), _kFwd = new(), _kFuncs = new(), _kBoot = new();
+private readonly CodeWriter _uPre = new(), _uTypes = new(), _uFwd = new(), _uFunc = new();
+```
+
+Why so many? Because the output isn't a single file. Recall from Chapter 5 that code lives in a **realm**, and that kernel code and userspace code are kept apart: they are compiled as separate C files, with somewhat different compiler flags (Chapter 14 shows that the generated userspace file is deliberately excluded from some kernel-only flags). So there are two **translation units** (a "translation unit" is simply one `.c` file as the C compiler sees it), plus one shared header:
+
+| Buffers                                          | End up in                  | Contents                                                                  |
+| ------------------------------------------------ | -------------------------- | ------------------------------------------------------------------------- |
+| `_sharedH`                                       | `shared.h`                 | Types used by both sides                                                  |
+| `_kPre`, `_kTypes`, `_kFwd`, `_kFuncs`, `_kBoot` | `kmain.c`                  | Kernel: preamble, types, forward declarations, function bodies, boot code |
+| `_uPre`, `_uTypes`, `_uFwd`, `_uFunc`            | `uproc.c` (or `program.c`) | Userspace: same pieces                                                    |
+
+And within each unit, the pieces are separate buffers because **C is order-sensitive**. C needs a type declared before it's used, and a function declared (or fully defined) before it's called. By keeping *preamble*, *types*, *forward declarations* and *function bodies* in separate buffers, the Emitter can write things in whatever order is convenient and still glue them together in the order C needs.
+
+## `Build()`: what gets emitted, in order
+
+```csharp
+public EmitOutput Build()
+{
+    EmitRefCountMode();         // #define GATA_RC_ATOMIC 0 or 1
+    EmitForwardTypedefs();      // typedef struct gata_Counter gata_Counter;
+    EmitEnums();
+    EmitAggregateTypes();       // arrays, function pointers, unions (in dependency order)
+    EmitIntrinsicProtos();
+    EmitUnionArc();             // retain/release for unions holding managed values
+    EmitUnionEq();
+    EmitResultTypedefs();       // Result_int, ...
+
+    foreach (var nb in module.NativeBlocks) EmitNativeBlock(nb);
+    foreach (var nt in module.NativeTypes) EmitNativeType(nt);
+    foreach (var cls in module.Classes) EmitClass(cls);
+    foreach (var fn in module.FreeFunctions) EmitFreeFunc(fn);
+    foreach (var proc in module.Processes) { EmitProcessState(proc); foreach (var t in proc.Threads) EmitThread(t, proc); }
+    ...
+}
+```
+
+Let's visit the interesting ones.
+
+### Forward typedefs
+
+A class can have a field that points to another class, and they might point at each other. In C that's solved with a **forward declaration**: `typedef struct gata_Counter gata_Counter;` announces "a struct by this name exists; I'll define it later". All of these are emitted first, in the shared header, so anything can mention any class pointer before the full struct is known.
+
+### Types that depend on other types
+
+Unions, fixed arrays, and function-pointer types can contain each other (a union whose variant holds an array of function pointers...). C requires the inner type to be fully defined first. `EmitAggregateTypes` does a **depth-first walk**: to emit a type, first emit its dependencies, then it. A union looks like this in C (using the `Shape` union from Chapter 10):
+
+```c
+typedef struct {
+    int __tag;                       // which variant is active: 0 = Circle, 1 = Rect, 2 = Point
+    union {
+        struct { double r; } Circle;
+        struct { double w; double h; } Rect;
+    } payload;                       // variants with no fields (Point) need no entry
+} gata_Shape;
+```
+
+That is exactly the `__tag` and `payload.Circle.r` that the Desugar pass's `match` lowering refers to (Chapter 10). For unions that hold managed values, the Emitter also generates `retain`/`release` functions that `switch` on the tag to count the right field (`EmitUnionArc`), and a generated equality function.
+
+### Result types
+
+Chapter 12's `Result_T` structs: for each distinct `throws` return type, `typedef struct { T value; bool has_error; } Result_T;`.
+
+### Classes
+
+A class turns into a C `struct`, plus functions. For our `Counter`:
+
+```c
+struct gata_Counter {
+    <obj_header> __gata_obj;      /* arc header */
+    int32_t n;                    /* field */
+};
+```
+
+The **object header is always the first member**. That's what lets `retain`/`release` treat any class pointer as a pointer to a header (the aliasing trick noted in `Runtime.g`). The header type's name isn't hardcoded: it comes from whatever libgata tagged `@intrinsic(obj_header)`.
+
+The class also gets:
+
+**An allocator**, the function behind `new Counter()`:
+
+```c
+static inline gata_Counter* new_Counter(void) {
+    gata_Counter* __o = (gata_Counter*)<alloc>(sizeof(gata_Counter));
+    *__o = (gata_Counter){0};                // zero everything
+    <obj_init>(__o, 0);                       // header: count = 1, destructor = none
+    gata_Counter__init(__o);                  // run the user's _init, if any
+    return __o;
+}
+```
+
+where `<alloc>` and `<obj_init>` stand for whatever C names libgata bound to those roles (Chapter 7). This is `EmitAllocator`. Field initializers (`int n = 5;`) are written in between.
+
+**A destructor** only if the class needs one: it has a `_deinit`, or fields that are themselves managed.
+
+```c
+static inline void gata_Counter__dtor(void* _vp) {
+    gata_Counter* self = (gata_Counter*)_vp;
+    /* call _deinit first, while all fields are alive */
+    /* then release each managed field */
+}
+```
+
+**Methods**, as plain C functions with an explicit `self` parameter:
+
+```c
+static inline void gata_Counter_Bump(gata_Counter* self, int32_t by)
+{
+    self->n = ((int32_t)(self->n + by));
+}
+```
+
+This is `MethodSig` plus `EmitFunctionBody`. A few things to notice in the body, each of which comes from a rule in the Emitter's `Write` method:
+
+* `self.n` became `self->n`: field access on a class reference uses `->` (on a union or result it uses `.`).
+* `self.n + by` is wrapped in `((int32_t)(...))`. That's `NarrowTo`: "pins an integer operator result to the type the front end gave it, which C would otherwise have chosen for itself". C's rule that adding two small integers promotes them to `int` can silently differ from Gata's; so Appa casts the result back to the type it decided on.
+* Parameter and local names that happen to be C keywords or macros (`default`, `int`, `NULL`, `stdin`, ...) get a trailing underscore (`Mangler.Local`), so a Gata variable named `default` or `char` doesn't break the C.
+
+### Free functions
+
+Our `Half`, as `Result_int Half(int x)`:
+
+```c
+static inline Result_int gata_Half(int32_t x)
+{
+    if (((int32_t)(x % 2)) != 0)
+    {
+        return (Result_int){ .has_error = true };
+    }
+    int32_t __ret0 = ((int32_t)(x / 2));
+    return (Result_int){ .value = __ret0, .has_error = false };
+}
+```
+
+(Names shown readable; in real output Densifier tokens like `__g8` replace `gata_Half` and so on, and temp numbers such as `__ret0` come from one counter shared by the whole program.)
+
+Why `static inline`? `Half` was declared at the file's top level, outside any realm, which makes it a **library function** (`IsLib`). Library code isn't owned by kernel or userspace, so each translation unit gets its own private `static inline` copy. That avoids duplicate-symbol link errors without needing a header to hold the definitions. Code declared *inside* a realm gets ordinary linkage and lives only in that realm's file. (Some library classes consisting purely of native C can go into `shared.h` once; `CanLiveInSharedHeader` decides.)
+
+### The entry function
+
+```c
+void gata_kernelspace_main(void) {
+    gata_Counter* c = new_Counter();
+    ...
+    release(c);
+}
+```
+
+Entry functions keep a fixed, readable name (see Chapter 10's Densifier), because the boot code calls `gata_kernelspace_main` by name. In a *hosted* build the user's entry becomes what `main()` calls instead.
+
+### Expressions
+
+`Write` is a big `switch` mapping expression nodes to C text. Some details:
+
+* **String literals**: `GATA_STRLIT(gata_String, "half=")`, a macro from libgata that builds a static string object (with the sentinel refcount from Chapter 11). Every `?` in the text is escaped to avoid C "trigraph" surprises (`NoTrigraphs`).
+* **Fixed-size arrays** are wrapped in a struct (`{ T _[N]; }`) so they can be passed and returned by value; indexing becomes `(arr)._[i]`.
+* **Operators** are fully parenthesized (`(a + b)`) so precedence is never the C compiler's problem.
+* `debug "msg"` and `panic "msg"` call whatever functions the environment bound to the `env_debug`/`env_panic` roles.
+
+### Native blocks pass through
+
+`native { }` blocks are written out **unchanged** (re-indented): `EmitNativeBlock` and `TrimC` just strip common leading whitespace. They go into the right buffer by the `@preamble(...)` target (`kernel`, `user`, `boot`).
+
+### Processes and threads
+
+For each process, `EmitProcessState` writes its variables as C `static`s, a state-initializer function, and a tiny **once-gate**:
+
+```c
+static volatile int <init>_gate = 0;
+static void <init>_enter(void) {
+    int _st = 0;
+    if (__atomic_compare_exchange_n(&<init>_gate, &_st, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        <init>();                                   /* I won the race: initialize */
+        __atomic_store_n(&<init>_gate, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&<init>_gate, __ATOMIC_ACQUIRE) != 2) { }   /* wait for the winner */
+}
+```
+
+Every thread of the process calls `<init>_enter()` first. The first one in does the initialization, and the others spin until it publishes "done" (value 2). This guarantees the process state is initialized exactly once, before any thread uses it, without the programmer writing any locking.
+
+## Layout: from buffers to files
+
+`Layout.Compose` takes the Emitter's output and decides which files exist:
+
+```csharp
+if (o.HasKernelRealm && o.HasUserRealm)   -> shared.h, kmain.c, uproc.c, uproc.h, umain.c
+else if (o.HasUserRealm)                  -> shared.h, program.c   (a hosted program)
+else if (o.HasKernelRealm)                -> shared.h, kmain.c     (kernel only)
+```
+
+The two flags come from the environment file's `@preamble` targets, not from your realm blocks. `env.GatOS.g` has both a kernel and a user preamble, so our example produces all five files even though it only writes `realm kernel` (its `uapps()` is empty). `env.hosted.g` has only a user preamble, which is what selects `program.c`.
+
+| File        | What                                                                                     |
+| ----------- | ---------------------------------------------------------------------------------------- |
+| `shared.h`  | pragma-once guard; forward typedefs, enums, unions, result types, shared library classes |
+| `kmain.c`   | kernel preamble + types + forward declarations + function bodies + boot code             |
+| `uproc.c`   | userspace code                                                                           |
+| `uproc.h`   | forward declarations of every thread entry function                                      |
+| `umain.c`   | the **launcher** `uapps()` that creates processes and spawns threads                     |
+| `program.c` | everything for a hosted build, plus a generated `main()`                                 |
+
+The **launcher** is generated, not hand-written, and uses no hardcoded names:
+
+```c
+void uapps(void) {
+    void* __p0 = <env_proc_create>("App");
+    <env_thread_spawn>(__p0, "Main", <thread entry>, 1);
+}
+```
+
+Those `<env_...>` names come from `sym.FloorName(Roles.EnvProcCreate)` etc. (Chapter 7). A background process also gets `<env_proc_hide>(handle)`. Porting GatOS to a different kernel means editing the environment file, not the compiler.
+
+For a hosted build, `HostedMain` writes the C `main`:
+
+```c
+int main(int argc, char** argv) {
+    gata_argc = argc;
+    gata_argv = argv;
+    uapps();                  // if any processes
+    <user entry>();           // if there's a userspace entry
+    return 0;
+}
+```
+
+### A small touch: decorative headers
+
+Each generated file begins with a decorative banner produced by `Finesse.GenerateKewlHeader(name)`. It's seeded from a SHA-256 hash of the file contents (`ContentSeed`), so the same program always yields byte-identical output. Reproducible builds are a nice property, and this keeps the decoration from breaking it.
+
+## Recap
+
+* The Emitter is deliberately **dumb**: one IR node in, one C fragment out. All decisions were made earlier.
+* It writes into **ten buffers** (shared + kernel + user, each split into sections) so C's ordering rules are easy to satisfy.
+* Classes become **structs** (header first) + **allocator** + optional **destructor** + **methods with `self`**; unions become **tagged structs**; `throws` results become **`Result_T`**.
+* Root-level declarations are **library code** (`static inline`, copied into each unit); realm-level ones live in their realm's file.
+* **Layout** assembles buffers into `shared.h`, `kmain.c`, `uproc.c`, `uproc.h`, `umain.c` or `program.c`, and generates the **launcher** and hosted `main()`.
+
+We now have C source files. Chapter 14 covers turning them into a bootable disk.
+
+---
+
+# Chapter 14: The Toolchain, the CLI and `.gconf`
+
+Appa has now produced C source. Up to this point the whole compiler has been pure logic: text in, text out. This chapter covers the remaining half of "make me a bootable OS": the command-line interface you actually type into, the project file that configures it, and the chain of external tools that turns C into something a computer can boot.
+
+## The commands
+
+`Program.cs` is the front door. Its command list:
+
+| Command           | What it does                                                   |
+| ----------------- | -------------------------------------------------------------- |
+| `appa install`    | Downloads everything Appa needs and sets up its home directory |
+| `appa update`     | Re-downloads and overwrites all of that, including Appa itself |
+| `appa new <name>` | Creates a new project                                          |
+| `appa check`      | Runs the front end only; prints diagnostics, produces nothing  |
+| `appa build`      | Full compile; for a GatOS project, produces an ISO             |
+| `appa run`        | `build`, then boots the ISO in QEMU                            |
+| `appa clean`      | Removes build outputs                                          |
+| `appa --version`  | Prints the version                                             |
+
+And options that tweak the build: `--env <file>`, `--entry <file>`, `--stdlib <dir>`, `--werror` (treat warnings as errors), `--emit-sourcemap` (write the Densifier's map), `--pure-transpile` (emit C and stop), and for `run` only: `headless` (no window) and `timeout=<duration>` (`30s`, `5m`, `1h`).
+
+### What `appa install` puts on your disk
+
+One home directory (under your user's local data folder, `appa/`) with five things:
+
+```
+appa/
+|-- toolchain/   # a cross-compiler (x86_64-elf-gcc), GRUB, xorriso, QEMU: per-OS bundles
+|-- libgata/     # the standard library (.g files), downloaded from the Gata repo
+|-- envs/        # env.GatOS.g, env.hosted.g
+|-- template/    # a copy of the GatOS kernel source (from GatOS's 'appa-template' branch)
+`-- bin/         # the appa executable itself
+```
+
+The key one to understand is **template**: the GatOS kernel, already written (in C and assembly), sitting there waiting. Appa's job is to slot your compiled Gata code into it.
+
+### What a project looks like
+
+`appa new hello` creates:
+
+```
+hello/
+|-- hello.gconf   # the project manifest
+|-- env.g         # copied from envs/env.GatOS.g
+`-- src/
+    `-- main.g    # a hello-world with a kernel realm and a userspace process
+```
+
+You've seen that `main.g` (a kernel `Main` that prints a message, plus a userspace `foreground process App` with a `thread Main { entry func Run() { ... } }`) in earlier chapters. It's the `Templates.GatOSMain` string in the source.
+
+## `.gconf`: the project manifest
+
+A `.gconf` is a small XML file. It describes *what* to build; Appa owns *how* (all the GCC flags). From `Manifest.cs`:
+
+```xml
+<appa>
+    <ProjectName>hello</ProjectName>
+    <TargetBackend>GatOS</TargetBackend>               <!-- GatOS | Hosted -->
+    <BuildMode>Debug</BuildMode>                        <!-- Debug | Release -->
+    <OutputType>Framebuffer</OutputType>                <!-- Framebuffer | Serial -->
+    <KeyboardSupport>Default</KeyboardSupport>          <!-- Default | External | Hotplug -->
+    <CapabilityDiscovery>On</CapabilityDiscovery>       <!-- On | Off -->
+</appa>
+```
+
+Every element is optional and has a default (the defaults are the first value in each comment, except `ProjectName`, which defaults to the folder name). Here's what each means:
+
+* **`TargetBackend`**: `GatOS` builds a bootable ISO. `Hosted` just writes C for you to compile yourself (Chapter 0).
+* **`BuildMode`**: `Debug` allows `debug`/`panic` statements and ships unoptimized with debug info; `Release` compiles with `-O3` and friends, and the type checker turns any `debug` or `panic` statement into the error `G036` (*"'debug' is not allowed in a release build"*). (Separately, `panic` is only valid in the kernel realm: `G031`.)
+* **`OutputType`**: print to the **Framebuffer** (the graphical screen) or to the **Serial** port. Serial lets the kernel drop the entire framebuffer subsystem.
+* **`KeyboardSupport`**: `Default` is PS/2 only, `External` adds USB keyboards, `Hotplug` also notices when you plug one in later.
+* **`CapabilityDiscovery`**: On (default) means Appa infers what the OS must provide (Chapter 10). Off means "assume everything", the escape hatch if some raw `native {}` code uses a feature that Appa can't see.
+
+The reader (`ManifestReader.Load`) is strict in a friendly way: an unknown value gives *"'foo' is not a valid `<BuildMode>`; expected one of: Debug, Release"*, and two `.gconf` files in one folder is an error.
+
+## Capabilities become compiler flags
+
+Remember the four flags from the CapabilityScan (`Mem`, `Input`, `Threads`, `Time`)? `Toolchain.ResolveCaps` combines them with the manifest, and this is where the **implication rules** live. Some capabilities can't exist without others in the kernel, so enabling one forces on the others it needs:
+
+```csharp
+bool discover = m.CapabilityDiscovery == CapabilityDiscovery.On;
+bool mem = !discover || caps.Mem;        // discovery off = assume everything
+...
+mem = mem || threads;                    // threads allocate internally
+input = input || threads;                // the scheduler UI is wired through the keyboard IRQ
+if (m.Keyboard == Keyboard.Hotplug) threads = true;   // hotplug watching runs as a kernel thread
+if (m.Keyboard is External or Hotplug) { mem = true; input = true; }   // USB enumeration allocates
+if (threads || input) mem = true;        // interrupts need ACPI/APIC, which map memory
+if (time) mem = true;                    // the clock needs the timer subsystem
+```
+
+Read it as a little dependency chart:
+
+```
+ Hotplug --> Threads --> Input --> Mem
+                           ^        ^
+ External -----------------+        |
+                                    |
+ Time ------------------------------+
+```
+
+Then `CapabilityDefines` turns the result into `-D` macros handed to GCC:
+
+| Macro                                              | When                                       |
+| -------------------------------------------------- | ------------------------------------------ |
+| `-DGATA_CAP_MEM`                                   | heap allocator included                    |
+| `-DGATA_CAP_INPUT`                                 | keyboard/input stack                       |
+| `-DGATA_CAP_THREADS` and `-DGATA_RC_ATOMIC=1`      | scheduler + multitasking; refcounts atomic |
+| `-DGATA_CAP_TIME`                                  | clock                                      |
+| `-DGATA_OUTPUT_SERIAL` or `-DGATA_CAP_FRAMEBUFFER` | from `OutputType`                          |
+| `-DGATA_KBD_DEFAULT` / `_EXTERNAL` / `_HOTPLUG`    | from `KeyboardSupport`                     |
+
+GatOS's C code is sprinkled with `#ifdef GATA_CAP_MEM ... #endif`. Whole subsystems vanish from the binary when their macro isn't defined. This is the mechanism behind the "66 KB vs 218 KB kernel" figure from Chapter 10. After a build Appa prints a one-line summary, e.g. `Capabilities: mem framebuffer (keyboard=default)`.
+
+> [!NOTE]
+> The README points out that these implication rules exist in three places that must agree: `ResolveCaps` in Appa, `src/kernel/caps.h` in GatOS, and GatOS's own `run.py`. A CI matrix checks them against each other. It's a nice example of a contract between two projects being kept honest by tests.
+
+## `BuildGatOSImage`: from C to ISO
+
+When the target is GatOS, `Toolchain.BuildGatOSImage` takes over. The steps, in order (the progress spinner you see in the terminal reports each of them):
+
+**1. Prepare a workspace.** Copy the entire `template/` (the GatOS kernel source) into a fresh temporary directory.
+
+**2. Drop in the generated C.** `Cli.WriteOutputs(output, kernelSrcDir)` writes `shared.h`, `kmain.c`, `uproc.c`, ... into `src/kernel/` inside that copy. Your Gata is now just some more source files in the kernel tree.
+
+**3. Compile every file.** `CompileAll` finds all `.c` and `.S` (assembly) files and compiles each one **in parallel** (one GCC process per CPU core) with the cross-compiler `x86_64-elf-gcc`:
+
+```csharp
+Parallel.ForEach(jobs, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, ...)
+```
+
+The flags come from `GatosFlags.Common`:
+
+| Flag                                  | Why                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `-m64`                                | 64-bit x86                                                                                             |
+| `-ffreestanding -nostdlib`            | there is no operating system or C library underneath us. *We are* the OS.                              |
+| `-fno-pic -mcmodel=kernel`            | a position-dependent kernel in the high half of the address space                                      |
+| `-mno-red-zone`                       | the "red zone" (a scratch area below the stack pointer) is unsafe when interrupts can fire at any time |
+| `-ffunction-sections -fdata-sections` | each function/variable in its own section so the linker can discard unused ones (`--gc-sections`)      |
+
+Release mode adds `-O3` and friends. Kernel files are compiled without the floating-point/SSE registers (`-mno-sse -mno-sse2 -mno-mmx -mno-80387`), because those registers belong to whatever thread got interrupted, and kernel code that touched them would corrupt that thread's state. The exceptions are the two files that need floats, `klibc/stdio.c` and `kernel/kmain.c` (`GatosFlags.FpuAllowed`, mirroring `KERNEL_FPU_ALLOWED` in GatOS's `run.py`), which get `-fno-tree-vectorize` instead.
+
+One subtle rule: your generated userspace file (`kernel/uproc.c`, constant `Toolchain.GeneratedUserTu`) is exempt from some kernel-specific flags. The comment says why: *"Flags that change language semantics must not be applied here."* Your Gata code shouldn't have its meaning altered by kernel-only options.
+
+If any file fails to compile, the remaining jobs are cancelled and GCC's error output is printed.
+
+**4. Link.** `LinkKernel` combines all the compiled `.o` files into one executable, `kernel.bin`, guided by GatOS's **linker script** (`linker.ld`), a file that says where in memory each section goes. It uses link-time optimization (`-flto`) and `--gc-sections` to drop anything unused, then `strip` removes debug symbols.
+
+**5. Make a bootable ISO.** `MakeIso`:
+
+* copies `kernel.bin` into an ISO directory layout,
+* runs `grub-mkstandalone` to build a UEFI boot loader (`BOOTX64.EFI`) that has the GRUB config baked in,
+* runs `grub-mkrescue` (using `xorriso` to write the actual ISO 9660 image) to produce `GatOS.iso`.
+
+**GRUB** is the bootloader introduced in the GatOS docs: the first program the machine runs after its firmware, which loads the kernel into memory and jumps to it.
+
+**6. Deliver.** The ISO and the bare kernel are copied into your project as `build/<project-name>.iso` and `build/<project-name>.bin` (with the name sanitized for filesystems).
+
+**7. Optionally run.** For `appa run`, `RunQemu` launches the emulator:
+
+```
+qemu-system-x86_64 -cdrom <the iso>
+    -serial mon:stdio                 <- COM1: boot markers + serial output -> your terminal
+    -serial file:artifacts/debug.log  <- COM2: GatOS's own debug log
+    -serial file:artifacts/user-debug.log   <- COM3: userspace debug channel
+    -cpu kvm64,+smep,+smap            <- enable CPU protections that stop the kernel executing/reading user pages by accident
+    [-nographic]                      <- if 'headless'
+```
+
+With `timeout=30s` Appa kills QEMU after 30 seconds. That's what makes automated tests possible: boot, wait, check the log, exit. The project has 1,226 tests across 60 files, and some of them boot real images this way.
+
+### Host differences
+
+On macOS the linker is invoked as plain `x86_64-elf-ld` instead of through GCC, and LTO is off (`isMac` checks all over `Toolchain.cs`). On Windows tool names get `.exe`. The `AppaPaths` class keeps all of that out of the build logic.
+
+## The Hosted path
+
+For `TargetBackend` = `Hosted` (or `--pure-transpile`), none of the above happens. `RunBuild` just writes the files to an output folder:
+
+```csharp
+if (!emitIso)
+{
+    string outDir = Path.Combine(root, Cli.TranspileDir);
+    Cli.WriteOutputs(output, outDir);
+    ...
+}
+```
+
+You get `shared.h` and `program.c`, and you compile with whatever C compiler you like. This is how language features can be tested in seconds on a developer's machine, without ever booting a VM, and why the environment file for hosted builds (`env.hosted.g`) maps everything onto `libc`.
+
+## Putting the entire build in one picture
+
+```
+   hello.gconf + env.g + src/main.g + libgata
+                        |
+                        v
+           +------------------------+
+           |   Pipeline.Transpile   |   read, lex and parse every file  (Ch 2-4)
+           +------------+-----------+
+                        v
+           +------------------------+
+           |  Pipeline.BuildModule  |   bind, monomorphize, collect, resolve, desugar,
+           +------------+-----------+   scan, DCE, densify, ownership  (Ch 5-12)
+                        v
+           +------------------------+
+           |       Validate*        |   environment, floor, intrinsics, structure, cycles
+           +------------+-----------+
+                        v
+           +------------------------+
+           |    Emitter + Layout    |   writes shared.h, kmain.c, ...  (Ch 13)
+           +------------+-----------+
+                        +--------------------------------------------+
+                        | GatOS target                               | Hosted target
+                        v                                            v
+     +-------------------------------------+          +----------------------------+
+     |       copy the GatOS template       |          | write shared.h + program.c |
+     +------------------+------------------+          +--------------+-------------+
+                        v                                            v
+     +-------------------------------------+          +----------------------------+
+     | gcc every file (parallel, -D flags) |          | you compile them yourself  |
+     +------------------+------------------+          +----------------------------+
+                        v
+     +-------------------------------------+
+     |         link -> kernel.bin          |
+     +------------------+------------------+
+                        v
+     +-------------------------------------+
+     |       grub + xorriso -> .iso        |
+     +------------------+------------------+
+                        v
+     +-------------------------------------+
+     |      qemu boots it  (appa run)      |
+     +-------------------------------------+
+```
+
+## Recap
+
+* The CLI offers `install / update / new / check / build / run / clean`; `check` stops after the front end, `build` goes all the way.
+* A project is a **`.gconf`** manifest, an **environment file**, and your `.g` sources.
+* The capability scan's findings are combined with the manifest by **`ResolveCaps`** (with implication rules) and become **`-D` flags** that let GatOS compile out unused subsystems.
+* A GatOS build copies the **kernel template**, adds your generated C, compiles every file in parallel with a cross-GCC, **links** with a linker script, and wraps the kernel in a **GRUB** ISO; `run` boots it in **QEMU**.
+* A Hosted build just writes C.
+
+One more piece of the puzzle: the compiler's relationship with *you*, when something goes wrong.
 
 ---
 
