@@ -27,6 +27,9 @@
 13. [Chapter 12: Errors, `throws`, `try`/`catch` and `defer`](#chapter-12-errors-throws-trycatch-and-defer)
 14. [Chapter 13: Emitting C](#chapter-13-emitting-c)
 15. [Chapter 14: The Toolchain, the CLI and `.gconf`](#chapter-14-the-toolchain-the-cli-and-gconf)
+16. [Chapter 15: Diagnostics and the End-to-End Recap](#chapter-15-diagnostics-and-the-end-to-end-recap)
+17. [Chapter 16: Working on the Compiler](#chapter-16-working-on-the-compiler)
+18. [Chapter 17: Glossary](#chapter-17-glossary)
 
 ---
 
@@ -3335,3 +3338,568 @@ One more piece of the puzzle: the compiler's relationship with *you*, when somet
 
 ---
 
+# Chapter 15: Diagnostics and the End-to-End Recap
+
+You've now seen every stage. This chapter does two things: it explains how the compiler *talks to you* (diagnostics), which is a thread running through all the previous chapters, and then it follows our example program through the **entire** pipeline in one table.
+
+## Part 1: Diagnostics
+
+A **diagnostic** is a message from the compiler: an error ("this is wrong, I can't continue") or a warning ("this is legal, but suspicious"). Appa invests heavily in them. Many compilers treat error messages as an afterthought; Appa's treat them as a feature, and a surprising fraction of the parser and the type checker exists purely to make messages better.
+
+### What a diagnostic is
+
+`Diagnostic.cs` defines the data:
+
+```csharp
+internal sealed record Diagnostic(Severity Severity, string Code, string Message, Loc Loc, string[] Hints)
+```
+
+* **Severity**: `Error` or `Warning`. Errors stop the build; warnings don't (unless you pass `--werror`).
+* **Code**: a stable identifier like `G005`. There are 103 of them, `G000` to `G102`, all declared as constants in the `Codes` class. A stable code means tests, documentation and users can refer to a specific kind of problem without depending on the wording.
+* **Message**: states the problem outright.
+* **Loc**: a file plus a `TextSpan` (start, length). Remember Chapter 3: every token and every AST node carries one.
+* **Hints**: optional extra lines of advice.
+
+The codes are grouped loosely by when I added them instead of by stage, but you'll notice families: `G003`-`G016` are name/type problems, `G021`-`G027` are control-flow and lint, `G044`-`G049` are lexical and syntactic, `G070`-`G084` are lint warnings from the type checker, `G085`-`G091` come from scopes, and so on. When you add a new one you just take the next number.
+
+### The `DiagnosticBag`
+
+All stages share one `DiagnosticBag`. Stages call:
+
+```csharp
+diag.Error(Codes.UndefinedVariable, file, span, "'foo' is not defined", hints);
+diag.Warn(Codes.ShadowedVariable, file, span, "...", hints);
+```
+
+The bag keeps counters (`HasErrors`, `ErrorCount`, `WarningCount`) that the pipeline checks between stages. Three extra features keep the output clean:
+
+1. **`TruncateTo(count)`**: drops everything after the first `count` diagnostics. The pipeline uses it at the start of each monomorphization round (so a round's complaints replace the previous round's instead of piling onto them) and after a parse error (so nonsense from later stages is discarded).
+2. **`InstanceScope(instance)`**: while the type checker is working inside a stamped generic instance, an identical `(code, message)` is only reported once for that instance (Chapter 6).
+3. **Poison types** (Chapter 8) stop one mistake cascading into many.
+
+### Rendering
+
+`DiagnosticBag.Render` formats a diagnostic in the style popularized by the Rust compiler. Here's the shape (the real thing is in color):
+
+```
+main.g:7:21: error[G005]: 'cuont' is not defined
+  |
+7 |     let int total = cuont + 1;
+  |                     ^^^^^
+```
+
+The ingredients, from `Render`'s code:
+
+* `file:line:col:` from `src.LineCol(span.Start)`, using only the file's base name.
+* The offending source line, with a gutter showing its line number (the gutter width adapts to the number of digits).
+* A line of carets `^` of the span's length, placed under the exact characters. (Tabs in the source line are copied into the padding so the carets line up.)
+* Each hint on its own `= help: ...` line.
+
+The `SourceSet` / `SourceText` classes (`src/Diagnostics`) hold every file's text for exactly this purpose: that's why `Transpile` registers each file's source with `sources.Add(path, src)` when it reads it.
+
+If a diagnostic has no usable location (e.g. "no @environment file in the build" is about the whole project), it renders as a single line without the snippet.
+
+### "Did you mean?"
+
+`Suggest.Closest(typed, candidates)` computes the Levenshtein edit distance (the minimum number of single-character insertions, deletions or substitutions to turn one string into another) between what you typed and every real candidate, and returns the closest one if the distance is at most half the length of what you typed. The type checker uses it for unknown methods and similar:
+
+```
+error[G006]: 'Counter' has no method 'Bmup'
+   = help: did you mean 'Bump'?
+```
+
+### Reporting: `Pipeline.ReportGataFiles`
+
+At the end of `RunFrontEnd`, `ReportGataFiles` decides what you actually see. Its behavior is a little surprising, so read this carefully:
+
+* It looks through the files in the build **in dependency order** and finds those with errors (or warnings, if `--werror` was passed, except warnings in libgata, which are never held against you).
+* It picks **one** failing file to report: preferably one *you* wrote, since the library comes first in dependency order and an error there is "nearly always a symptom" (the source's words).
+* It prints **only that file's** diagnostics, sorted by line, then a count summary (`2 errors, 1 warning`), and exits with status 1.
+
+So if two of your files each contain an error, you will see one file's errors first, fix them, and then see the other's. That's deliberate, not a bug.
+* If nothing fails, it prints the warnings belonging to non-library files, and a "Checked N files" line.
+* Diagnostics that don't belong to any file (the ones with locations like `<runtime>` or `<environment>`, such as a missing `@intrinsic` role or a missing floor bind) are handled last, as "orphans", with the same fail-or-print logic.
+
+> [!NOTE]
+> One ordering detail from `RunBuild` is worth knowing: after `RunFrontEnd` returns (which has already exited on any front-end error), `RunBuild` runs the emitter and *then* checks `diag.HasErrors` once more. That's because the emitter itself can still raise errors, e.g. `MissingIntrinsic` when a required `@intrinsic` role is unbound at the moment it needs the C name.
+
+## Part 2: The whole journey, in one table
+
+Here is our example program from Chapter 1, tracked through every stage. (Names are shown readable; real output uses dense tokens.)
+
+| #   | Stage                 | Chapter | What happens to the example                                                                                                                                                                                                                                          |
+| --- | --------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | **Transpile / load**  | 2       | `main.g` (and `env.g`) read; `import Console/Int/String` followed into libgata; each file lexed + parsed; import graph built.                                                                                                                                        |
+| 2   | **Lexer**             | 3       | `let Counter c = new Counter();` → 9 tokens. `$"half={h}"` flattened to `InterpStrStart StrLit { h } InterpStrEnd`.                                                                                                                                                  |
+| 3   | **Parser**            | 4       | Tokens → AST: `ClassDecl Counter`, `FuncDecl Half (throws)`, `ContextDecl(kernel){ entry func Main }`. `Half(...) catch {...}` → `CatchCallExpr`.                                                                                                                    |
+| 4   | **ScopeBinder**       | 5       | `Main`'s realm gets scope `kernel`. `Counter`, `Half` are root: unchanged.                                                                                                                                                                                           |
+| 5   | **Monomorphizer**     | 6       | No user generics. (Libgata's `List[T]` etc. would be stamped if used.)                                                                                                                                                                                               |
+| 6   | **SymbolCollector**   | 7       | Registers class `Counter` (field `n`, methods `_init`, `Bump`, `Value`), free function `Half` (throws), entry `Main`. Assigns C names (`gata_Counter_Bump`, `gata_Half`). Binds libgata's `@intrinsic`s.                                                             |
+| 7   | **TypeResolver**      | 8       | Resolves every name and call, checks `c.Bump(10)` fits, infers `h`'s type as `int` from the throws call, builds the IR. `x % 2` etc. get casts to the common type.                                                                                                   |
+| 8   | **(loop check)**      | 6       | No pending generic seeds, so no second round.                                                                                                                                                                                                                        |
+| 9   | **ValidateCNames**    | 1/7     | No two declarations share a C name.                                                                                                                                                                                                                                  |
+| 10  | **Desugar**           | 10      | `$"half={h}"` (2 parts) → one `+` concatenation.                                                                                                                                                                                                                     |
+| 11  | **CapabilityScan**    | 10      | `new` reachable → `Mem`. No input, time or processes. Output: `-DGATA_CAP_MEM` (+ framebuffer/keyboard defaults).                                                                                                                                                    |
+| 12  | **Dce**               | 10      | Everything in libgata not reachable from `Main` (and the ARC roles) is dropped.                                                                                                                                                                                      |
+| 13  | **Densifier**         | 10      | `Counter`, its methods, `Half` → `__gN` tokens. `Main` keeps its name.                                                                                                                                                                                               |
+| 14  | **Ownership**         | 11, 12  | `c` registered as owner → `release(c)` at the end; `Half`'s `throw;`/`return` become `Result_int` literals; the `catch` becomes `Result_int __res_h = ...; if (__res_h.has_error) h = -1; else h = __res_h.value;`; the concatenated string is hoisted and released. |
+| 15  | **Validate***         | 1/7     | `ValidateEnvironment`, `ValidateFloor`, `ValidateIntrinsics`, `ValidateStructure` (exactly one kernel `entry`), `WarnReferenceCycles`.                                                                                                                               |
+| 16  | **Emitter**           | 13      | Structs, allocator `new_Counter`, methods, `Result_int` typedef, `gata_kernelspace_main`.                                                                                                                                                                            |
+| 17  | **Layout**            | 13      | The GatOS environment has kernel and user preambles: `shared.h`, `kmain.c`, `uproc.c`, `uproc.h`, `umain.c` (with an empty `uapps()`).                                                                                                                              |
+| 18  | **Toolchain**         | 14      | Template copied; C added; cross-GCC compiles all files with `-DGATA_CAP_MEM…`; link; GRUB + xorriso → `build/<name>.iso`.                                                                                                                                            |
+| 19  | **QEMU** (`appa run`) | 14      | Boots; GatOS runs `gata_kernelspace_main`; prints `half=5` (10 is even, so `Half(10)` = 5).                                                                                                                                                                          |
+
+(The program calls `Bump(10)` so `Value()` is `10`; `10 % 2 == 0`, so `Half` succeeds with `5`. If you changed it to `Bump(7)` the `catch` handler would run and it would print `half=-1`.)
+
+## Part 3: The ten ideas to remember
+
+If you keep only ten things from this document, keep these:
+
+1. **A compiler is a pipeline.** Each stage does one job and hands a transformed program to the next.
+2. **The AST records what you wrote; the IR records what you meant.** Names resolved, types attached, overloads chosen.
+3. **Names are flattened early.** Realm/process scopes become unique decorated names in the very first semantic pass, so nothing downstream needs scopes.
+4. **Monomorphization copies generics into concrete types**, and a loop handles the cases where type checking discovers more work.
+5. **The compiler hardcodes no runtime names.** Roles (`@intrinsic(role)`) and the environment file connect it to libgata and the OS.
+6. **Lowering turns fancy features into plain ones**: `match`/`switch`/interpolation (Desugar), ARC and `throws`/`defer` (Ownership).
+7. **Whole-program knowledge buys leanness**: dead-code elimination and capability inference.
+8. **The emitter is deliberately dumb.** Every decision belongs earlier.
+9. **Error messages are a feature.** Spans everywhere, hints, poison types, first-error parsing.
+10. **Order matters.** When a pass is placed where it is, there is a reason (and the source usually says why).
+
+The next chapter turns all of this into practical advice for working in the source.
+
+---
+
+# Chapter 16: Working on the Compiler
+
+The first fifteen chapters were about *understanding*. This one is about *doing*: finding your way around the source, building and debugging it, making the most common kinds of edits, and avoiding the traps that the rest of the document warned you about, collected in one place.
+
+> [!NOTE]
+> File names, line counts (approximate, rounded from v2.2.2) and the lists of places to touch were checked against the source, but if a recipe disagrees with the code, trust the code and the compiler's own error messages.
+
+## Part 1: The source map
+
+Appa is about 21,000 lines of C# in 44 files under `src/`, plus a test project. Here is every file, grouped the same way the pipeline is grouped. The "Chapter" column says where it was explained.
+
+### `src/CLI/` : the driver (Chapters 1, 2, 14, 15)
+
+| File                                                                                                  | Lines     | What lives there                                                                                                                                                                                                                   |
+| ----------------------------------------------------------------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Program.cs`                                                                                          | 500       | The entry point. A `switch` on `args[0]` (`install`, `update`, `new`, `clean`, `build`, `run`, `check`, `help`, `--version`), option parsing, `RunNew`, `RunCheck`, `RunBuild`.                                                    |
+| `Pipeline.cs`                                                                                         | 670       | **The most important file to read first.** `Transpile` (import walk), `VisibleModules`, `RunFrontEnd`, `BuildModule` (the monomorphization loop and the pass order), all the `Validate*` checks, `ReportGataFiles`, `DiscoverEnv`. |
+| `Toolchain.cs`                                                                                        | 400       | `.gconf` capability resolution, the GCC flag sets, `BuildGatOSImage` (compile, link, strip, GRUB, ISO) and the QEMU launcher.                                                                                                      |
+| `Manifest.cs`                                                                                         | 100       | Reading the project's `.gconf` XML.                                                                                                                                                                                                |
+| `Installer.cs`, `GitHubDirDownloader.cs`                                                              | 480 + 270 | `appa install` / `update`: downloading the toolchain, libgata and the environment files.                                                                                                                                           |
+| `AppaConsts.cs`, `CliUtil.cs`, `Fmt.cs`, `Banner.cs`, `Spin.cs`, `Scratch.cs`, `SingleFileCompile.cs` | small     | Paths and version constants, terminal colors and the spinner, the startup banner, a few helpers. You will rarely need these.                                                                                                       |
+
+### `src/Syntax/` : text to tree (Chapters 3, 4)
+
+| File         | Lines | What lives there                                                                                                      |
+| ------------ | ----- | --------------------------------------------------------------------------------------------------------------------- |
+| `Token.cs`   | 60    | The `TK` enum: every kind of token.                                                                                   |
+| `Lexer.cs`   | 640   | `Tokenize`, the keyword dictionary, the 7 annotations, interpolated strings, `native` blocks.                         |
+| `NativeC.cs` | 60    | Helpers for the raw C text inside `native { }` blocks.                                                                |
+| `Ast.cs`     | 680   | Every AST node, as C# `record`s. Families: `TopLevel`, `ClassMember`, `Stmt`, `Expr`, `TypeSpec`, `Annotation`.       |
+| `Parser.cs`  | 2105  | Recursive descent, the precedence ladder, speculation (`Mark`/`Rewind`), and the "missing `let`" style error helpers. |
+
+### `src/Semantics/` : names, generics, symbols, types (Chapters 5 to 8)
+
+| File                             | Lines     | What lives there                                                                                        |
+| -------------------------------- | --------- | ------------------------------------------------------------------------------------------------------- |
+| `ScopeTree.cs`, `ScopeBinder.cs` | 150 + 780 | The scope tree and the pass that turns `Name` into `Name@kernel`-style qualified names.                 |
+| `Monomorphizer.cs`               | 1020      | Stamping generic classes and unions into concrete copies.                                               |
+| `SignatureKey.cs`                | 95       | "Are these two parameter lists the same overload?"                                                      |
+| `SymbolTable.cs`                 | 440       | `SymKind`, the `Roles` contract, the `SymbolTable` itself, the `IntrinsicOrNull` / `FloorName` lookups. |
+| `SymbolCollector.cs`             | 310       | Pass 1: register every declaration, catch duplicates, then assign C names.                              |
+| `TypeResolver.cs`                | **4885**  | The giant. Name resolution, type checking, linting and IR building, in one recursive walk.              |
+
+### `src/IR/` and `src/Lowering/` : the private language and its passes (Chapters 9 to 12)
+
+| File                                                        | Lines              | What lives there                                                                                                                                                                  |
+| ----------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Ir.cs`                                                     | 610                | `PrimTypes` (the primitive-type table), `IrType` and `IrTypes` (hash-consing), every `IrExpr` / `IrStmt` node, `IrFunction` / `IrClass` / `IrProcess` / `IrModule`, `Visibility`. |
+| `ManagedTypes.cs`                                           | 70                 | Which types are reference counted.                                                                                                                                                |
+| `IrWalker.cs`, `IrRewriter.cs`                              | 160 + 500          | The two generic tree traversals that most passes are built on.                                                                                                                    |
+| `NodeCoverage.cs`                                           | 65                 | Debug-build assertions that catch "I added a node and forgot a pass".                                                                                                             |
+| `Desugar.cs`, `CapabilityScan.cs`, `Dce.cs`, `Densifier.cs` | 150, 100, 210, 170 | The four cleanup passes (Chapter 10).                                                                                                                                             |
+| `Ownership.cs`                                              | 1060               | ARC, `throws`, `try`/`catch`, `defer` (Chapters 11 and 12).                                                                                                                       |
+
+### `src/Backend/` : IR to C (Chapter 13)
+
+| File                         | Lines    | What lives there                                                                                                              |
+| ---------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `Emitter.cs`                 | 1460     | Turns IR into C text, into ten separate `CodeWriter`s.                                                                        |
+| `Layout.cs`                  | 170      | Sorts those writers into files: `shared.h`, `kmain.c`, `uproc.c`, `program.c` ...                                             |
+| `Mangler.cs`, `NameTable.cs` | 370 + 60 | C names for everything, the C reserved-word list, `KernelEntry = "gata_kernelspace_main"`.                                    |
+| `CodeWriter.cs`              | 95      | A small indenting string builder.                                                                                             |
+| `Finesse.cs`                 | 760      | The decorative header/banner text (seeded from a SHA-256 of the content so the same program always produces the same output). |
+
+### `src/Diagnostics/` : talking to the user (Chapter 15)
+
+`Diagnostic.cs` (the record, the `Codes` list, `Suggest`, `DiagnosticBag` and its renderer), `SourceText.cs` (line/column lookup), `TextSpan.cs` (a start and a length).
+
+### `tests/`
+
+An xunit project (`Appa.Tests.csproj`) with about 60 test files and two small Gata programs used as fixtures (`Fixtures/Boot`, `Fixtures/BootRelease`). The shared helpers are in `Harness/`.
+
+> [!TIP]
+> If you only have an hour to get oriented, read `Pipeline.cs` from `RunFrontEnd` down to the end of `BuildModule`. It is about 150 lines, and it is a table of contents for the whole compiler: every pass you have met in this document is called, in order, from there.
+
+## Part 2: Building, running and debugging
+
+You need the **.NET 10 SDK**.
+
+```bash
+# run the compiler without publishing it
+dotnet run --project Appa.csproj -- --help
+
+# run the whole test suite
+dotnet test
+
+# the shipped binary is a native-AOT publish
+dotnet publish /p:PublishProfile=Linux-x64      # or Windows-x64, Mac-Arm, Mac-Intel
+```
+
+### Looking at what the compiler produced
+
+The most useful debugging tools are in the CLI, not in a debugger:
+
+* **`appa check`** runs the front end only (Chapters 2 to 12, plus the validations) and reports diagnostics. It does not emit C or invoke GCC. Use it when you are working on parsing, name resolution or type checking.
+* **`appa build --pure-transpile --env env.g --entry src/main.g`** runs everything up to and including the Emitter, writes the generated C into a `transpilation/` folder next to the entry file (`src/transpilation/` here), and stops *before* the toolchain. Open `program.c` (Hosted) or `kmain.c` / `shared.h` (GatOS) and read what the backend actually wrote.
+* **`--emit-sourcemap`** writes a map from the Densifier's unreadable `__gN` names back to the original names. Without it the generated C is very hard to read, by design (Chapter 10).
+* **`--werror`** turns warnings into errors. Handy in tests that assert "no warnings".
+
+### Debugging language semantics with normal tools
+
+The **Hosted** target (`TargetBackend` in `.gconf`, with `env.hosted.g`) produces an ordinary C program that runs as a normal process. That means you can put the output under `gdb`, `valgrind` or a sanitizer build (`-fsanitize=address,undefined`) and debug ARC bugs (double release, leak, use after free) without booting a kernel. The test suite does exactly this: its execution tests compile with AddressSanitizer/UndefinedBehaviorSanitizer when a compiler on the machine supports them, and `SanitizerCoverageTests` exists to say loudly when they were silently not switched on (see also `HostedEndToEndTests`, `ArcLifetimeTests`).
+
+### A debugging routine that works
+
+1. **Reproduce with the smallest Gata program** you can. Put it in a scratch project.
+2. **Which stage is wrong?** `appa check` fails → front end. `--pure-transpile` output looks wrong → the Ownership pass or the Emitter. The C compiles but behaves wrongly → look at the generated C, usually ownership. The C does not compile → `EmittedCCompilesTests` is the kind of test to copy.
+3. **Read the generated C** with `--emit-sourcemap` turned on.
+4. **Find the pass** using the table in Part 1 and the end-to-end table in Chapter 15, then read only that pass.
+5. **Write the failing test first** (Part 5), then fix it.
+
+## Part 3: Recipes for common edits
+
+Every recipe is built around one fact: **the compiler has no central registry for most things, so a new feature means touching every pass that looks at that kind of node.** The good news is that the compiler tells you when you missed a place (see "Safety nets", below).
+
+### Recipe A: add a new statement (using `defer` as the map)
+
+`defer` is a good model because it touches every layer. If you search for `DeferStmt` and `IrDefer`, you land on exactly these places:
+
+| #   | Layer           | File                                          | What to do                                                                                                                                                                                                                                                        |
+| --- | --------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Lexer           | `Token.cs`, `Lexer.cs`                        | Add a `TK.Defer` member and a `["defer"] = TK.Defer` line in the `Keywords` dictionary.                                                                                                                                                                           |
+| 2   | AST             | `Ast.cs`                                      | Add `record DeferStmt(Stmt Action, TextSpan Span) : Stmt(Span)`.                                                                                                                                                                                                  |
+| 3   | Parser          | `Parser.cs`                                   | In `ParseStmtInner`, add `if (At(TK.Defer)) return ParseDeferStmt(s);` and write that method.                                                                                                                                                                     |
+| 4   | Monomorphizer   | `Monomorphizer.cs`                            | In `SubStmt`, add a `case DeferStmt` that rebuilds the node with its children substituted (so type arguments inside a generic get replaced). If the statement has nothing to substitute, add it to the "inert" list in `NodeCoverage.AssertInertAstStmt` instead. |
+| 5   | Type checker    | `TypeResolver.cs`                             | In `ResolveStmt`, add a `case DeferStmt` that checks rules and returns an `IrDefer`. Also teach the small analyses (`DefinitelyReturns`-style helpers) what the node means: `IrDefer => false` appears in two of them.                                            |
+| 6   | IR              | `Ir.cs`                                       | Add `record IrDefer(IrStmt Action) : IrStmt`.                                                                                                                                                                                                                     |
+| 7   | Traversals      | `IrWalker.cs`, `IrRewriter.cs`                | Visit the children: a `case IrDefer` in `IrWalker`, and an `Update…` method plus a `case` in `IrRewriter`'s `MapStmt`.                                                                                                                                            |
+| 8   | Lowering        | `Ownership.cs`                                | `defer` is lowered away here (`LowerDefer`), so nothing after this pass ever sees an `IrDefer`. A statement that survives to the backend needs this step to leave it alone.                                                                                       |
+| 9   | Backend         | `Emitter.cs`                                  | Only needed if the node survives to the backend. `defer` does not, so there is no case.                                                                                                                                                                           |
+| 10  | Other IR passes | `Dce.cs`, `CapabilityScan.cs`, `Densifier.cs` | They extend `IrWalker`/`IrRewriter`. If they only need the default "visit children" behavior, you do nothing. If the node has a special meaning to them (it references a function, say), add a case.                                                              |
+| 11  | Diagnostics     | `Diagnostic.cs`                               | If it has its own rules, add codes (Recipe D). `defer` has `G062 DeferTransfer`.                                                                                                                                                                                  |
+| 12  | Tests           | `tests/`                                      | A parser test, a semantic-diagnostic test, and an execution test (Part 5).                                                                                                                                                                                        |
+
+### Recipe B: add a new expression or IR node
+
+The same list, shorter, since expressions have no frames:
+
+1. `Ast.cs` (AST node) → `Parser.cs` (where in the precedence ladder? New postfix forms go in the postfix loop).
+2. `Monomorphizer.SubExpr` (or `NodeCoverage.AssertInertAstExpr` if it has no type arguments).
+3. `TypeResolver.ResolveExpr` builds the typed IR node. Remember that **every IR expression has a type**: if you cannot assign one, you have not finished resolving it.
+4. `Ir.cs` (new `IrExpr`), then `IrWalker.WalkExpr` and `IrRewriter.MapExpr`. Add it to `NodeCoverage.AssertInertIrExpr` *only* if it has no child expressions.
+5. `Ownership.cs`: decide whether the node produces an owned value (a "producer") or just reads one ("borrowed"), as in Chapter 11. This is the step people forget, and it causes leaks or double releases instead of compile errors.
+6. `Emitter.cs`: add a case in the expression writer. If you forget, the Emitter throws `UnreachableException: [Emitter] unhandled IrExpr: <name>` instead of silently doing something wrong.
+
+### Recipe C: add a runtime role (a compiler/runtime contract name)
+
+A *role* is a name the compiler needs from the runtime (Chapter 7).
+
+1. Add a constant to `Roles` in `SymbolTable.cs` **and** to the `Roles.All` set below it.
+2. If it is part of the environment "floor" (an `env_*` role), add its default name to the `FloorDefaults` table. Otherwise it is a mandatory ARC-style role, and you add it to `ArcRoles` in `Pipeline.ValidateIntrinsics` so a missing binding is an error (`G019`).
+3. Annotate the matching libgata function with `@intrinsic(your_role)`.
+4. Wherever the compiler needs the name, ask for it: `Role(module, Roles.YourRole)` in lowering passes, `sym.FloorName(...)` for floor roles. Never write the C name directly in the compiler; that is the whole point of the contract.
+5. If using it should mean "the program needs this capability", teach `CapabilityScan` (it compares call targets against `FloorName(Roles.EnvRead)` and friends).
+6. If DCE must never remove it, add it to the roots list in `Dce.cs`.
+
+### Recipe D: add a diagnostic code
+
+1. Take the next number in `Codes` (`Diagnostic.cs`); the last one is `G102`. Codes are just string constants, so nothing else needs registering.
+2. Raise it with `diag.Error(Codes.Yours, file, span, "message", hints)` or `diag.Warn(...)`. Give it a precise span and, whenever possible, a hint. If a typed name was a typo, use `Suggest.Hints(typed, candidates)`.
+3. Add a test in `SemanticDiagnosticsTests`, `WarningDiagnosticsTests`, `ParserDiagnosticsTests` or `LexerDiagnosticsTests`, depending on the stage.
+
+### Recipe E: add a primitive type
+
+Primitives are one line in the `PrimTypes.Table` in `Ir.cs`: C spelling, whether it is an integer or a float, its promotion rank, and signedness. Every other predicate (`IsPrim`, `IsIntCanon`, `Rank`, `IntBits`...) derives from the table. Then check the places that have *special* behavior per type: `TypeResolver`'s cast and literal-narrowing code, the stringify role choice (`StringifyInt` vs `StringifyLong` etc.), and the `Mangler`/`CType` function if the new type needs a header.
+
+### Recipe F: add an annotation
+
+The seven annotations (`@intrinsic`, `@preamble`, `@extern`, `@environment`, `@keep`, `@builtin`, `@shadows`) touch four layers: the `switch` in `Lexer.cs` that turns `@name` into a token (`@intrinsic`, `@preamble` and `@builtin` take a parenthesized argument), a new `TK.AtYours` in `Token.cs`, the `Annotation` record in `Ast.cs`, and `ParseAnnotations` in `Parser.cs`. After that the information is available on the declaration, and whatever pass needs it (`SymbolCollector`, `Dce`, `Densifier`...) reads it.
+
+### Recipe G: add a CLI flag or a `.gconf` key
+
+CLI options are parsed in two `switch`es in `Program.cs` (one for `build`/`run`, one for `check`). `.gconf` is read in `Manifest.cs` and interpreted in `Toolchain.ResolveCaps`, where the implication rules live (e.g. enabling threads implies enabling memory). If you add a capability, remember to add its `-D` define there and to `CapabilityScan`.
+
+### Safety nets that exist
+
+Appa is built to complain when you forget a place:
+
+* `NodeCoverage` asserts, **in Debug builds only** (they are `[Conditional("DEBUG")]`), that any node falling into the default arm of `IrWalker`, `IrRewriter` or `Monomorphizer.SubStmt` is on an explicit "has no children" list. Its error message tells you exactly what to add.
+* The `Emitter` throws on unknown statements and expressions.
+* The test suite includes `NodeCoverageTests`, `GrammarFuzzTests`, `TortureTests` and `CrossFeatureDifferentialTests`, which exercise combinations of features.
+
+> [!CAUTION]
+> Release builds do not run `NodeCoverage`. `dotnet test` builds in Debug by default, so you get the assertions there, but if you only ever run a published binary you will not see them.
+
+## Part 4: The gotchas, all in one place
+
+These are traps that each earlier chapter flagged, plus a few extras. They are grouped by where they bite.
+
+### Loading and parsing
+
+1. **Only two files are roots** (the environment file and the entry file). A `.g` file nobody imports is never read. (Chapter 2)
+2. **Imports are transitive.** Importing a module lets you see everything *it* imports. (Chapter 2)
+3. **The parser stops at the first error.** A file with a syntax error yields exactly one parse error, and every later-stage diagnostic is thrown away after loading. If you are adding syntax and see only one error, that is expected. (Chapters 2, 4)
+4. **Parser speculation is `Mark`/`Rewind`.** When you add syntax to a bracketed construct, make sure a failed attempt leaves no state behind (no recorded generic uses, no consumed tokens). (Chapter 4)
+5. **Parser depth is capped at 200** (`MaxDepth`), so absurdly nested expressions fail cleanly with an error instead of crashing the compiler.
+6. **Interpolated strings are flattened by the Lexer** into ordinary tokens with `{` `}` as punctuation, so `}` inside an interpolation is not a string terminator. (Chapter 3)
+
+### Names and generics
+
+7. **The name flattening happens first.** After `ScopeBinder`, a name like `Helper@kernel` is just an identifier. If you generate a name somewhere later, it has to follow the same convention. (Chapter 5)
+8. **`@shadows` is checked in both directions.** Shadowing an outer name without `@shadows` is an error, and `@shadows` with nothing to shadow is an error too (`G088`). (Chapter 5)
+9. **Generic classes are stamped by the Monomorphizer, but generic *functions and methods* are stamped by the TypeResolver**, on demand, with inference. That is why the loop in `BuildModule` exists: stamping can discover more work. (Chapter 6)
+10. **There is a cap of 6 rounds** (`MaxMonomorphizationRounds`). A program that keeps producing new instantiations stops there. (Chapters 1, 6)
+11. **Each round restarts from the pristine parsed programs**, and the diagnostics of the previous round are truncated. A pass that mutates the original AST in place would corrupt the next round. (Chapter 6)
+12. **Generic uses are triaged three ways.** A use like `List[int]` written in ordinary code is stamped right away. A use that mentions the type parameters of an enclosing generic *class or union* (say `List[T]` inside `Map[K, V]`) is *deferred* and replayed once its owner has been stamped and `T` means something. A use inside a generic *function* is skipped entirely, because the TypeResolver stamps generic functions on demand. (Chapter 6)
+
+### Symbols and the runtime contract
+
+13. **C names are assigned last** in the collector, because overloads change the mangled name. Don't read `CName` before `AssignCNames` has run. (Chapter 7)
+14. **A "ref" difference is not an overload.** Two functions that differ only in `ref` are one signature (`SignatureKey`). (Chapter 7)
+15. **Private functions get a hash in their C name** (`gata_f<hash>_Name`), to avoid collisions across files; do not rely on guessing a name. The one fixed name is the kernel entry, `gata_kernelspace_main`. (Chapter 7)
+16. **The `Roles` set is closed.** An unknown `@intrinsic(...)` role is an error (`G017`), a duplicate binding is an error (`G018`), and a missing ARC role is an error (`G019`). The `env_*` roles are *optional renames* over defaults like `_env_alloc`. (Chapter 7)
+17. **Exactly one `@environment` file.** The compiler hardcodes none of the OS function names. (Chapters 2, 7)
+
+### Type checking
+
+18. **Order of name lookup:** local → process state → class → free function. If something resolves to the wrong thing, check this order. (Chapter 8)
+19. **Overload scoring:** exact match costs 0, widening 1, narrowing 2. A tie is `G015`, no candidate is `G016`. (Chapter 8)
+20. **Poison type.** After an error, an expression gets `IrType.Error`, and later checks stay quiet about it. If you add a check, skip it when an operand is the poison type or you will report cascades. (Chapter 8)
+21. **Throwing calls can't nest** inside other expressions; each needs its own temp and check. (Chapters 8, 12)
+22. **In release mode, `debug` is an error** (`G036`); `panic` is allowed only in kernel code (`G031`). (Chapter 8)
+23. **`IrType`s are hash-consed.** Equal types are the *same object*, so comparing with `==`/reference equality is correct, but only if you create types through `IrTypes` (`IrTypes.Prim`, `IrTypes.Ptr`...), never with a bare `new`. (Chapter 9)
+
+### Lowering
+
+24. **The pass order is fixed:** … → Desugar → CapabilityScan → **Dce → Densifier → Ownership**. Dce must precede Densifier (it works with real names), and Ownership comes last because the other passes want to see the program *before* retain/release calls are sprinkled through it. (Chapter 10)
+25. **The Densifier keeps some names.** Entry points, `@keep` declarations, externs, enums, unions, native types and process state keep their names, so C code that refers to them by name still works. (Chapter 10)
+26. **A producer must be released exactly once.** The most common Ownership bug is a new expression that creates an owned value but is treated as borrowed (a leak), or the reverse (a double release). (Chapter 11)
+27. **`unsafe` suspends ARC** inside its block. Code there neither retains nor releases. (Chapter 11)
+28. **`defer` bodies are re-lowered at every exit**, so their temp names differ per copy, and code size grows with the number of exits. A `defer` body cannot `return`, `break`, `continue`, `throw`, `assign` or `defer` (`G062`), and cannot be a bare declaration (`G072`). (Chapter 12)
+29. **`WarnReferenceCycles` (`G101`) is a warning, not a fix.** ARC cannot collect cycles. (Chapter 11)
+
+### Emitting and building
+
+30. **The Emitter should stay dumb.** Make decisions earlier. It still can raise errors (e.g. a missing intrinsic when it needs the C name), so `RunBuild` checks `HasErrors` once more after it. (Chapters 13, 15)
+31. **Root-level library declarations are emitted `static inline` per translation unit**, so a library function appears in several C files; do not assume one global definition. (Chapter 13)
+32. **Output must be deterministic.** The decorative headers are seeded from a hash of the content and nothing may depend on dictionary iteration order or the clock. `BuildDeterminismTests` compares two builds. (Chapter 13)
+33. **The generated userspace file is exempt from some GCC flags** that the kernel files use. (Chapter 14)
+34. **Only one failing file is reported per run** (preferring author files over library files); fix it and re-run to see the next. (Chapter 15)
+
+## Part 5: Tests
+
+`dotnet test` runs 1,226 tests. Most do not need anything installed. Here is a map by what you are touching:
+
+| If you change...           | Look at these tests                                                                                                                |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| The Lexer                  | `LexerTests`, `LexerDiagnosticsTests`                                                                                              |
+| The Parser                 | `ParserTests`, `ParserDiagnosticsTests`, `AsOperatorParserTests`, `GrammarFuzzTests`                                               |
+| Scopes / names             | `ScopeTreeTests`, `ScopeQualifierTests`, `ScopeHardeningTests`, `ScopeFuzzTests`, `MultiFileTests`, `FileSplitEquivalenceTests`    |
+| Generics                   | `GenericMethodsAndAmbiguityTests`, `ContainerGrowthTests`                                                                          |
+| Type checking and warnings | `SemanticDiagnosticsTests`, `WarningDiagnosticsTests`, `SemanticFidelityTests`, `LanguageCoreTests`                                |
+| Runtime roles              | `IntrinsicValidationTests`                                                                                                         |
+| ARC / `throws` / `defer`   | `ArcLifetimeTests`, `CatchCallTests`, `AssignCatchTests`, `MemoryEngineTests`                                                      |
+| Cleanup passes             | `CapabilityScanTests`, `NodeCoverageTests`, `SymbolReachabilityExecutionTests`                                                     |
+| The Emitter and mangling   | `EmittedCCompilesTests`, `CPortabilityTests`, `ManglingCollisionTests`, `BuildDeterminismTests`, `CompilationIndependenceTests`    |
+| The toolchain flags        | `ToolchainFlagsTests`                                                                                                              |
+| Whole programs             | `HostedEndToEndTests`, `BootTests`, `CrossFileExecutionTests`, `BookSamplesTests`, `TortureTests`, `CrossFeatureDifferentialTests` |
+
+Two practical notes:
+
+* **Boot tests need the toolchain.** They run `ToolchainProbe.HasGatOSToolchain()` first, and call `Assert.Skip(...)` (so they show as skipped, not failed) unless `appa install` has put GCC, libgata and QEMU in place. The Hosted end-to-end tests need only a normal C compiler.
+* **Execution tests are the best kind.** For anything in lowering or the Emitter, the strongest test compiles a small Gata program, runs it and checks its output, as `HostedEndToEndTests` and the Boot fixture do. A test that only checks "the compiler didn't crash" will miss ownership bugs.
+
+You now have the map. The last chapter is a glossary of every term used in this document.
+
+---
+
+# Chapter 17: Glossary
+
+Every piece of jargon used in this document, in plain words, in alphabetical order. The chapter where each idea is explained properly is in brackets.
+
+**`@intrinsic(role)`**: an annotation in libgata that says "this function fills the compiler's `role` slot". How the compiler learns the name of `retain`, `release`, `alloc` and friends without hardcoding them. [Ch 7]
+
+**Annotation**: an `@word` written before a declaration that gives the compiler extra information. There are seven: `@intrinsic`, `@preamble`, `@extern`, `@environment`, `@keep`, `@builtin`, `@shadows`. [Ch 3, 7]
+
+**AOT (ahead-of-time) compilation**: .NET can run a program by compiling it while it runs (JIT) or compile it to a native executable beforehand (AOT). Appa is shipped AOT, which is why `appa` is a single native binary. [Ch 14]
+
+**AST (abstract syntax tree)**: the tree form of your program that the Parser produces. It records *what you wrote*: `if` nodes with a condition and a body, call nodes with a name and arguments. Names are still just text and nothing has a type yet. [Ch 4]
+
+**ARC (automatic reference counting)**: Gata's memory management. Every heap object carries a counter of how many things point to it. `retain` adds one, `release` subtracts one, and at zero the object is freed. Appa's Ownership pass inserts these calls so you never write them. [Ch 11]
+
+**Backend**: the part of the compiler that works with the finished IR and produces output (the Emitter, Layout, Mangler). Compare *front end*. [Ch 1, 13]
+
+**Borrowed**: in Ownership, an expression that *reads* an existing value without creating a new reference (a variable, a field). Nothing needs releasing. Opposite of *producer*. [Ch 11]
+
+**Capability**: one of four things a program might need from the OS: memory (`Mem`), keyboard input (`Input`), time (`Time`), threads (`Threads`). `CapabilityScan` works out which are used, so unused parts of GatOS are left out. [Ch 10, 14]
+
+**`CName`**: the name a declaration will have in the generated C code. [Ch 7]
+
+**Catch (inline)**: `f(x) catch { assign v; }`, handling a `throws` call right where it happens. [Ch 12]
+
+**Closed set**: a list that is fixed in the compiler. The `Roles` set is closed: you cannot invent a new role in Gata code. [Ch 7]
+
+**Code generation / emission**: writing the final output text (here, C). [Ch 13]
+
+**Compiler**: a program that translates a program from one language into another. [Ch 0]
+
+**Cross-compiler**: a compiler that runs on one kind of machine and produces code for another. Appa's bundled GCC runs on your computer and produces x86_64 code for GatOS. [Ch 14]
+
+**DCE (dead code elimination)**: deleting code that can never run. Appa's version is *whole program*: it starts from the entry points and the required runtime hooks and keeps only what is reachable from them. [Ch 10]
+
+**Defer**: a Gata statement that runs an action when the current block is left, however it is left. [Ch 12]
+
+**Definite assignment**: a check that a variable has certainly been given a value on every path before it is read. [Ch 8]
+
+**Densifier**: the pass that renames functions and classes to short tokens like `__g4k` to make the C smaller. Entry points, `@keep` items and a few other names keep their names. It can write a *source map* so you can translate back. [Ch 10]
+
+**Desugar**: rewriting convenient syntax ("syntactic sugar") into simpler syntax. `match`, `switch` and string interpolation become plain `if` chains and string operations. [Ch 10]
+
+**Diagnostic**: a message from the compiler, an error or a warning, with a code like `G005`, a location and optional hints. [Ch 15]
+
+**Dependency order**: an ordering of files so that every file comes after the files it imports. [Ch 2]
+
+**Entry point**: the function where the program starts. In Gata it is marked `entry` and lives in the kernel realm; its C name is `gata_kernelspace_main`. [Ch 1, 7]
+
+**Environment (file)**: the single `@environment` file of a build. It is the bridge between Gata and the platform: it defines `_env_alloc`, `_env_panic` and the rest in native C. There is one for GatOS and one for Hosted. [Ch 2, 7]
+
+**Floor**: the small set of `_env_*` functions the environment file must provide (allocate, print, panic, read, time, create process or thread). The "floor" the rest of the runtime stands on. [Ch 7]
+
+**Front end**: the part of the compiler that *understands* the program: loading, lexing, parsing, scopes, generics, symbols and type checking. It ends with the typed IR. [Ch 1]
+
+**Generic**: a class or function written once with a placeholder type, such as `List[T]`, that works for many types. [Ch 6]
+
+**GatOS**: the small operating system kernel that Gata programs are compiled into. [Ch 0]
+
+**Hash-consing**: making sure equal values are stored once, so that "are these two types the same?" is a single pointer comparison. How the IR's types work. [Ch 9]
+
+**Header (object header)**: the first bytes of every heap object, holding its reference count. [Ch 11, 13]
+
+**Hosted**: the second Appa target. It produces an ordinary C program (`program.c`) that runs as a normal process on your computer, instead of an operating system image. [Ch 0, 14]
+
+**Inference**: working out a type that you did not write, such as `let x = 5;` having type `int`, or `T` in a generic call being `int`. [Ch 6, 8]
+
+**Instantiation**: one concrete use of a generic, like `List[int]`. [Ch 6]
+
+**Interpolated string**: `$"half={h}"`, a string with expressions inside braces. [Ch 3, 10]
+
+**IR (intermediate representation)**: the compiler's private language between Gata and C. Like the AST but with every name resolved, every expression typed and every overload chosen. [Ch 9]
+
+**Kernel / user (visibility)**: where code runs on GatOS. Each IR declaration is `Shared`, `Kernel` or `User`, which decides which C file it ends up in. [Ch 9, 13]
+
+**Lexer**: the stage that reads raw characters and groups them into tokens. Also called a tokenizer or scanner. [Ch 3]
+
+**libgata**: Gata's standard library, written in Gata with some native C. `import Console;` loads `Console.g` from it. [Ch 2, 7]
+
+**Lifecycle (`_init` / `_deinit`)**: the special methods a class can have; `_init` runs after creation and `_deinit` runs just before the object is freed. [Ch 7, 11]
+
+**Lowering**: rewriting something high-level into something simpler and closer to the target. Every pass after the type checker is a lowering. [Ch 10 to 12]
+
+**Mangling (name mangling)**: producing a unique C name for each declaration, like `gata_Counter_Bump` or `Result_int`. Needed because C has no classes, namespaces or overloading. [Ch 7, 13]
+
+**Managed type**: a type that is reference counted (class instances, strings, and the like) as opposed to plain values such as `int`. [Ch 11]
+
+**Mark / Rewind**: the parser's way of *trying* an interpretation, and going back to the saved position if it fails. [Ch 4]
+
+**Monomorphization / Monomorphizer**: "mono" = one, "morph" = shape. The Monomorphizer takes generic code like `List[T]` and, for each concrete use (`List[int]`, `List[String]`), writes out a separate copy with `T` replaced by the real type. C has no generics, so every generic must be turned into specific, concrete code before emission. [Ch 6]
+
+**Native block / native type**: raw C written inside Gata (`native { ... }`, `native type`). Appa copies it through unexamined. [Ch 3, 7]
+
+**Orphan (diagnostic)**: a diagnostic that belongs to no file, such as a missing runtime hook. [Ch 15]
+
+**Overload / overload resolution**: several functions with the same name but different parameter types, and the process of choosing which one a call means. [Ch 7, 8]
+
+**Ownership (pass)**: the lowering pass that inserts retain/release calls and turns `throws`, `try`/`catch` and `defer` into plain C control flow. [Ch 11, 12]
+
+**Parser**: the stage that reads tokens and builds the AST using the language's grammar. [Ch 4]
+
+**Pass**: one stage of the compiler that transforms the program (or checks it). The compiler is a sequence of passes. [Ch 1]
+
+**Poison type**: the special `Error` type given to an expression that already failed to type-check, so later checks stay quiet instead of reporting cascades of follow-up errors. [Ch 8]
+
+**Precedence**: which operators bind tighter, so `a + b * c` means `a + (b * c)`. The Parser encodes it as a ladder of functions. [Ch 4]
+
+**Preamble**: raw C that goes at the top of the generated output (`@preamble`), for `#include` lines and helper definitions. [Ch 7, 13]
+
+**Process (Gata)**: a named bag of threads declared in Gata ("pure deployment topology", in the source's words). It holds no logic itself, but can own *process variables* (shared state initialised once before first use), and runs in the foreground or background. [Ch 5, 13]
+
+**Producer**: in Ownership, an expression that creates a new reference the caller now owns and must eventually release (`new Foo()`, a function returning an object). Opposite of *borrowed*. [Ch 11]
+
+**Qualified name**: a name with its scope attached, like `Helper@kernel`. [Ch 5]
+
+**Realm**: a block that says where its code lives: `realm kernel { ... }` or `realm userspace { ... }`. It also acts as a naming scope. [Ch 5]
+
+**Record (C#)**: a C# type for immutable data. Every AST and IR node is a record. [Ch 4, 9]
+
+**Recursive descent**: a parsing technique where each grammar rule is a function that calls the functions for the rules inside it. [Ch 4]
+
+**Reference cycle**: objects that point to each other, so their counts never reach zero. ARC cannot free them; Appa warns with `G101`. [Ch 11]
+
+**Refcount**: the number stored in an object's header. [Ch 11]
+
+**Role**: a named slot the compiler needs the runtime to fill, such as `alloc` or `release`. [Ch 7]
+
+**Round (monomorphization)**: one pass through scope binding, stamping, symbol collection and type resolution. The compiler repeats rounds, up to 6, until no new generic instances appear. [Ch 1, 6]
+
+**Scope**: a region of code in which certain names are visible. [Ch 5]
+
+**Seed (generic seed)**: a request left by the type checker saying "this generic class or union needs to be stamped for these types", which triggers another round. [Ch 6]
+
+**Shadowing**: declaring a name that hides an outer one with the same name. In Gata the hiding scope must say `@shadows`. [Ch 5]
+
+**Source map**: a file that maps generated names back to the original ones. Written with `--emit-sourcemap`. [Ch 10]
+
+**Span (`TextSpan`)**: a start position and a length in a source file. Every token and node has one, which is how error messages point at the right characters. [Ch 3, 15]
+
+**Stamp**: to produce one concrete copy of a generic with the type parameters replaced. [Ch 6]
+
+**Symbol table**: the compiler's directory of every declaration (classes, fields, methods, functions) with its kind, signature and C name. [Ch 7]
+
+**Template (generic)**: the original generic declaration, kept until its instances are made and then removed. [Ch 6]
+
+**Throws**: a function marked `throws` may fail; callers must handle it. Lowered to a `Result_T` struct. [Ch 12]
+
+**Token**: one meaningful chunk of source text: a keyword, name, number, string or punctuation, plus its location. [Ch 3]
+
+**Translation unit**: in C, one `.c` file together with the headers it includes; the unit the C compiler works on. Appa produces several: `kmain.c`, `uproc.c`, `umain.c` or `program.c`. [Ch 13]
+
+**Transitive closure (of imports)**: all the files reachable by following imports repeatedly. [Ch 2]
+
+**Transpiler (source-to-source compiler)**: a compiler whose output is another high-level language instead of machine code. Appa turns Gata into C. [Ch 0]
+
+**TypeResolver**: the big pass that decides what every name and expression means and what type it has, reports errors and builds the IR. [Ch 8]
+
+**Union (Gata)**: a type that holds one of several possible variants, emitted as a tagged struct in C. [Ch 13]
+
+**Unsafe**: a block in which Gata's reference counting is switched off. [Ch 11]
+
+**Visible modules**: for each file, the set of files it is allowed to see (itself and its transitive imports). [Ch 2]
+
+**Walker / Rewriter**: the two general-purpose tree traversals over the IR. A walker only looks; a rewriter can replace nodes. Most IR passes are built on one of them. [Ch 9, Ch 16]
+
+**Whole-program compilation**: seeing all of the program at once (every file plus the library) instead of one file at a time. It enables dead-code elimination and capability inference. [Ch 0]
