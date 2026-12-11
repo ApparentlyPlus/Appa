@@ -7,6 +7,8 @@
 // the test builds this same source twice: whatever the Debug image prints, the Release image has
 // to print. That makes the runtime pair our oracle without a lookup table, so an optimiser that reorders a
 // refcount write against a field write shows up as a differing line.
+//
+// Author: u/ApparentlyPlus & Claude Opus 5.5
 
 import Console;
 import String;

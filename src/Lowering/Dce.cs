@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus
+
 namespace Appa;
 
 internal sealed class Dce(IrModule m) : IrWalker

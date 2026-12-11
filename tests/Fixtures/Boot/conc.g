@@ -15,6 +15,8 @@
  * console, and 'debug' takes only a literal), so each reporter checks the invariants itself
  * and announces a verdict marker. BootTests asserts the '-ok' markers appear and that no
  * '-BAD' marker appears anywhere.
+ *
+ * Author: u/ApparentlyPlus & Claude Opus 5.5
  */
 
 import Console;

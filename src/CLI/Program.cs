@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus
+
 using Appa;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
