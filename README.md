@@ -126,7 +126,7 @@ Update: It freakin' WORKS!1!!!1!
 
 ## What's Inside the Compiler
 
-Appa is roughly **23,000 lines of C#** across 43 files, published as a **self-contained, ahead-of-time-compiled** native binary, so there is no .NET runtime to install and startup is instant.
+Appa is roughly **21,000 lines of C#** across 44 files, published as a **self-contained, ahead-of-time-compiled** native binary, so there is no .NET runtime to install and startup is instant.
 
 It is a real compiler, not a preprocessor. Source goes through a full frontend into a typed IR, gets lowered and optimized, and only then becomes C.
 
@@ -151,7 +151,7 @@ The frontend re-runs for up to **6 rounds**, because resolving a generic call ca
 | **DCE** | Drops everything the entry points can't reach. You import `List` and use one method; you pay for one method. |
 | **Densifier** | Rewrites readable names to dense ones. `--emit-sourcemap` writes a `sourcemap.json` so you can map them back. |
 | **Ownership** | Inserts ARC retain/release, and lowers `throws` and `defer`. |
-| **Emitter** | C99-ish output, into `program.c` and `shared.h`. |
+| **Emitter** | C99-ish output: `shared.h`, `kmain.c`, `uproc.c`, `uproc.h` and `umain.c` for a GatOS build, or `shared.h` and `program.c` for a Hosted one. |
 
 ### Capability Inference
 
@@ -210,7 +210,6 @@ Same deal as GatOS: better you hear it from me now than discover it yourself.
 |---|---|
 | **An optimizer** | Appa does DCE and monomorphization, then hands C to GCC and lets it do what it is extremely good at. Writing a second-rate optimizer in front of a first-rate one is a losing trade. |
 | **Incremental compilation** | The whole program is compiled every time. It takes well under a second for a realistic project, so there has been no reason to build a cache and a dependency graph to invalidate it. |
-| **A language server** | There is a VS Code extension in the [Gata repo](https://github.com/ApparentlyPlus/Gata) for syntax highlighting, but no LSP. `appa check` is fast enough to hook into a save action, which covers most of the value. |
 | **Separate compilation / linking Gata to Gata** | Gata programs are whole-program compiled. This is what makes DCE and capability inference possible in the first place — you cannot drop the scheduler if some other translation unit might still want it. |
 | **Targets other than x86_64** | One architecture, done properly. GatOS is x86_64 only, so there is nothing else to lower to. |
 
@@ -241,14 +240,26 @@ myos/
 └── src/main.g     Your program
 ```
 
-And `src/main.g` starts life looking like this:
+And `src/main.g` starts life looking like this (with your project's name in the greeting):
 
 ```gata
+import Misc;
 import Console;
 
 realm kernel {
     entry func Main() {
-        Console.PrintLine("Hello from the kernel!");
+        Misc.PrintBanner();
+        Console.PrintLine("Hello from myos!");
+    }
+}
+
+realm userspace {
+    foreground process App {
+        thread Main {
+            entry func Run() {
+                Console.PrintLine("Hello from userspace!");
+            }
+        }
     }
 }
 ```
@@ -311,7 +322,7 @@ A project argument is a directory or a path to its `.gconf`; the default is the 
 | `--no-path` | Install without touching `PATH`. |
 | `--force` | Overwrite an existing install without confirming. |
 
-**Build options** (also accepted by `run` and `check`):
+**Build options** (also accepted by `run`; `check` takes `--stdlib`, `--werror`, `--env` and `--entry`):
 
 | Option | Description |
 | --- | --- |
@@ -348,7 +359,7 @@ appa build --pure-transpile --env env.g --entry src/main.g
 
 ## Testing
 
-Appa has **1186 tests across 59 files**, run with `dotnet test`. They are not all unit tests — a good portion of the suite compiles real Gata programs and checks what comes out the other end:
+Appa has **1226 tests across 60 files**, run with `dotnet test`. They are not all unit tests — a good portion of the suite compiles real Gata programs and checks what comes out the other end:
 
 | Area | What it covers |
 | --- | --- |
@@ -357,7 +368,7 @@ Appa has **1186 tests across 59 files**, run with `dotnet test`. They are not al
 | **Backend** | That the emitted C actually compiles, C portability, build determinism, compilation independence. |
 | **Capabilities** | That `CapabilityScan` infers the right set, and that the implication lattice holds. |
 | **End to end** | Booting real ISOs in QEMU and parsing the serial log, plus the Hosted path run as a native binary. |
-| **Book samples** | Every code sample in the language guide is compiled, so the docs cannot silently rot. |
+| **Book samples** | Every code sample in the language guide is run through the real parser, so the docs cannot silently rot. |
 
 ```bash
 dotnet test
@@ -394,7 +405,7 @@ dotnet run --project Appa.csproj -- --help
 dotnet publish /p:PublishProfile=Linux-x64
 ```
 
-Swap `Linux-x64` for `Windows-x64` or `Mac-Arm` or `Mac-Intel` as needed.
+Swap `Linux-x64` for `Windows-x64` or `Mac-Arm` or `Mac-x64` as needed.
 
 ### Development Workflow
 
@@ -421,9 +432,9 @@ And because the `Hosted` backend emits ordinary C, you can put the output under 
 
 ## Documentation
 
-The language itself is documented at book length in [The Gata Programming Language](https://github.com/ApparentlyPlus/Gata) — grammar, type system, diagnostics reference, and the standard library. Every sample in it is compiled by Appa's test suite, so it stays true.
+The language itself is documented at book length in [The Gata Programming Language](https://github.com/ApparentlyPlus/Gata) — grammar, type system, diagnostics reference, and the standard library. Every sample in it is parsed by Appa's test suite, so it stays valid Gata.
 
-For the compiler's own internals, the write-ups (will) live in an upcoming `docs/` folder.
+The compiler's own internals are written up in [The Appa Book](./docs/Appa-Book.md), from the pipeline walkthrough down to a contributor's map of the source tree.
 
 
 ## Contributing
