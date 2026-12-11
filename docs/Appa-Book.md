@@ -2,6 +2,8 @@
 
 *A guide to Appa, the Gata-to-C compiler behind GatOS and PawStack, written for someone who has never built a compiler and wants to end up able to fully understand it from the ground up.*
 
+Author: u/ApparentlyPlus & Claude Opus 5.5
+
 ## About this document
 
 **What it is:** A single-file edition of an 18-chapter series (Chapters 0 to 17). It follows one tiny Gata program from source text to a bootable image, stage by stage, then ends with a contributor's guide (source map, edit recipes, gotchas, tests) and a glossary.
