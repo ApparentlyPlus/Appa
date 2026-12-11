@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus
+
 namespace Appa;
 
 internal sealed record EmitOutput(string SharedHeader, string KernelPreamble, string KernelTypes,

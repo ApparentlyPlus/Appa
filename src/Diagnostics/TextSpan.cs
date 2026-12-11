@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus
+
 namespace Appa;
 
 internal readonly record struct TextSpan(int Start, int Length)

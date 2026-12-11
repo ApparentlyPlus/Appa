@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus & Claude Opus 5.5
+
 import Console;
 import List;
 

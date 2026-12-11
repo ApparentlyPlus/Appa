@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus
+
 namespace Appa;
 
 internal readonly record struct ScopeId(int Value)

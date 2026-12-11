@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus
+
 using System.Collections.Frozen;
 
 namespace Appa;

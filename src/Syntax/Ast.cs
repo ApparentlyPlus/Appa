@@ -1,3 +1,5 @@
+// Author: u/ApparentlyPlus
+
 namespace Appa;
 
 // Every AST node gets a TextSpan on creation - none are built without a location.
